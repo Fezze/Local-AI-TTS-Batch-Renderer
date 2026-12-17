@@ -172,10 +172,12 @@ and headings. Unmarked continuation files stay in the preceding section; a file
 boundary alone no longer creates a chapter. If no structural markers exist, the
 text remains one logical section. A single navigation link does not hide later
 chapter headings, and an empty chapter anchor can introduce text in the next file.
-Adjacent headings for a chapter number and title stay with the same chapter.
-Inline emphasis stays inside its paragraph. Common HTML entities such as
-`&nbsp;` are supported in legacy EPUB chapter files. An unreadable XHTML spine
-item stops the scan with its filename so it cannot produce a partial audiobook.
+Adjacent headings for a chapter number and title stay together unless an explicit
+chapter marker starts a new chapter. File and folder numbers follow reading order
+even when navigation lists chapters in a different order. Inline emphasis stays
+inside its paragraph. Common HTML entities such as `&nbsp;` work in chapter files,
+EPUB 3 navigation and NCX. Unreadable XHTML spine items, including documents
+without a `<body>`, stop the scan with the affected filename.
 
 Batch workers split long chapters ahead of rendering into tasks estimated to
 produce approximately 30 minutes of audio. The default `--job-max-chars auto`
@@ -224,8 +226,9 @@ checkpoint, manifest and audio paths. Completed tasks are skipped and interrupte
 tasks resume their pinned chunk size. The saved work plan prevents mixing different
 source contents or task-size settings in the same output directory. To change those,
 use a new `--output-dir`; `--fresh` resets partial rendering, not the saved work plan.
-When EPUB interpretation changes existing chapter boundaries, use a new output
-directory for that book rather than combining old and new layouts.
+Manifest and checkpoint names preserve periods in chapter titles. Use a new
+output directory for books previously rendered with truncated names, different
+chapter boundaries or different file numbering to avoid mixing layouts.
 
 ## Common usage
 

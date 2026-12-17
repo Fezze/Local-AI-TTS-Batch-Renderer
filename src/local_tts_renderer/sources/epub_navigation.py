@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
 
 from ..document_helpers import clean_plain_text
+from .epub_xml import parse_epub_xml
 
 
 @dataclass
@@ -60,13 +61,20 @@ def _parse_nav_list(ordered: ET.Element | None, path: str) -> list[TocNode]:
     return nodes
 
 
+def _read_navigation(archive: zipfile.ZipFile, path: str) -> ET.Element:
+    try:
+        return parse_epub_xml(archive.read(path))
+    except ET.ParseError as exc:
+        raise ValueError(f"Cannot read EPUB navigation {path} in {archive.filename}: {exc}") from exc
+
+
 def load_epub_toc(archive: zipfile.ZipFile, package_path: str, package_xml: ET.Element) -> list[TocNode]:
     items = package_xml.findall('.//{*}manifest/{*}item')
     for item in items:
         if 'nav' not in item.get('properties', '').split() or not item.get('href'):
             continue
         path = normalize_epub_path(package_path, item.attrib['href'])
-        doc = ET.fromstring(archive.read(path))
+        doc = _read_navigation(archive, path)
         for nav in doc.findall('.//{*}nav'):
             types = nav.get('{http://www.idpf.org/2007/ops}type', '').split()
             if 'toc' in types or nav.get('role') == 'doc-toc':
@@ -75,7 +83,7 @@ def load_epub_toc(archive: zipfile.ZipFile, package_path: str, package_xml: ET.E
         if item.get('media-type') != 'application/x-dtbncx+xml' or not item.get('href'):
             continue
         path = normalize_epub_path(package_path, item.attrib['href'])
-        doc = ET.fromstring(archive.read(path))
+        doc = _read_navigation(archive, path)
         nav = doc.find('.//{*}navMap')
         if nav is not None:
             return parse_ncx_navpoints(nav.findall('{*}navPoint'), path)

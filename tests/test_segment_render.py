@@ -100,3 +100,64 @@ def test_segment_interrupt_keeps_other_outputs_and_resumes_exactly(tmp_path, mon
     selected=doc.chapters[0].text[jobs[0].text_start:jobs[0].text_end]
     assert ' '.join(' '.join(runtime[before:]).split())==' '.join(selected.split())
     assert sibling.read_bytes()==sibling_bytes
+
+
+def test_dotted_titles_keep_independent_checkpoints_manifests_and_audio(tmp_path, monkeypatch, runtime):
+    from local_tts_renderer.scheduler_jobs import reset_job_for_fresh_run
+
+    source = tmp_path / 'book.epub'
+    out = tmp_path / 'out'
+    toc = '''<ncx><navMap>
+        <navPoint><navLabel><text>Dr. Smith</text></navLabel><content src="../a.xhtml"/></navPoint>
+        <navPoint><navLabel><text>Dr. Smith</text></navLabel><content src="../b.xhtml"/></navPoint>
+        </navMap></ncx>'''
+    text = 'Short. ' + 'Word' * 35 + ' ends here.'
+    make_epub(source, {'a.xhtml': f'<p>{text}</p>', 'b.xhtml': '<p>Second.</p>'}, toc)
+    monkeypatch.setattr(sys, 'argv', ['batch', '--input', str(source), '--out', str(out),
+                        '--job-max-chars', '0', '--warmup-text', '', '--heartbeat-seconds', '0'])
+    args = scheduler_args.parse_args()
+    jobs, _, caches = build_jobs([source], out, False, job_max_chars=0)
+    assert [j.output_name for j in jobs] == ['01-Dr. Smith', '02-Dr. Smith']
+    cache = caches[source]
+    assert execute(jobs[1], source, args, cache, monkeypatch) == 0
+    sibling = out / 'book' / '02-Dr. Smith.json'
+    original = sibling.read_bytes()
+
+    # Use a second explicit output name sharing the same prefix before the dot.
+    alternate = replace(jobs[1], output_name='01-Dr. Smith-c002')
+    assert execute(alternate, source, args, cache, monkeypatch) == 0
+    alternate_manifest = out / 'book' / '01-Dr. Smith-c002.json'
+    alternate_bytes = alternate_manifest.read_bytes()
+    runtime.clear()
+    write = cli_render_flow.OutputPartWriter.write_audio
+
+    def interrupt_after_continuation(writer, audio):
+        write(writer, audio)
+        if len(runtime) == 3:
+            cli_render_flow.request_termination()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(cli_render_flow.OutputPartWriter, 'write_audio', interrupt_after_continuation)
+        with pytest.raises(KeyboardInterrupt):
+            execute(jobs[0], source, args, cache, scoped)
+    checkpoint = out / 'book' / '01-Dr. Smith.resume.json'
+    assert json.loads(checkpoint.read_text())['manifest_chunks'][-1]['continues_word'] is True
+    assert not (out / 'book' / '01-Dr.resume.json').exists()
+    pending, skipped, _ = build_jobs([source], out, False, job_max_chars=0)
+    assert [j.chapter_index for j in skipped] == [2]
+    assert len(pending) == 1 and pending[0].render_max_chars == 40
+    assert execute(pending[0], source, args, cache, monkeypatch) == 0
+    assert not checkpoint.exists()
+    manifest = out / 'book' / '01-Dr. Smith.json'
+    chunks = json.loads(manifest.read_text())['chunks']
+    assert runtime == [chunk['text'] for chunk in chunks]
+    assert max(map(len, runtime)) <= 40
+    assert ''.join(('' if c.get('continues_word') else ' ') + c['text'] for c in chunks).strip() == text
+    pending, skipped, _ = build_jobs([source], out, False, job_max_chars=0)
+    assert not pending and len(skipped) == 2
+
+    reset_job_for_fresh_run(out, jobs[0])
+    assert not manifest.exists()
+    assert sibling.read_bytes() == original
+    assert alternate_manifest.read_bytes() == alternate_bytes
+    assert Path(json.loads(alternate_bytes)['parts'][0]['mp3_path']).is_file()

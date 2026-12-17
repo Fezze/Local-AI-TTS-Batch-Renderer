@@ -13,6 +13,7 @@ from .cli_audio_utils import create_audio_with_retry
 from .cli_chunking_utils import chunk_section
 from .cli_models import AudioMetadata, Chunk, PartialRunComplete, DEFAULT_HEARTBEAT_SECONDS
 from .cli_part_writer import OutputPartWriter
+from .part_naming import checkpoint_path_for, manifest_path_for
 from .document_helpers import slugify
 from .cli_render_cleanup import (
     list_render_artifacts,
@@ -35,6 +36,19 @@ TERMINATION_REQUESTED = threading.Event()
 
 def request_termination() -> None:
     TERMINATION_REQUESTED.set()
+
+
+def _manifest_chunk(chunk: Chunk, chapter: Chapter) -> dict:
+    manifest_chunk = {
+        "index": chunk.index,
+        "heading": chunk.heading,
+        "chapter": chapter.title,
+        "chars": len(chunk.text),
+        "text": chunk.text,
+    }
+    if chunk.continues_word:
+        manifest_chunk["continues_word"] = True
+    return manifest_chunk
 
 
 def render_chunk_audio(
@@ -75,13 +89,7 @@ def render_chunk_audio(
         silence = np.zeros(int(current_rate * silence_ms / 1000), dtype=np.float32)
         audio = np.concatenate([audio, silence])
 
-    manifest_chunk = {
-        "index": chunk.index,
-        "heading": chunk.heading,
-        "chapter": chapter.title,
-        "chars": len(chunk.text),
-        "text": chunk.text,
-    }
+    manifest_chunk = _manifest_chunk(chunk, chapter)
 
     elapsed = progress_state["elapsed_offset"] + (time.time() - progress_state["started_at"])
     display_completed = min(completed_chunks, total_chunks) if total_chunks else completed_chunks
@@ -158,8 +166,8 @@ def render_audio(
 ) -> dict:
     TERMINATION_REQUESTED.clear()
     manifest_root = output_root / final_stem_override if final_stem_override else output_root
-    manifest_path = manifest_root.with_suffix(".json")
-    checkpoint_path = manifest_root.with_suffix(".resume.json")
+    manifest_path = manifest_path_for(manifest_root)
+    checkpoint_path = checkpoint_path_for(manifest_root)
     chunk_dir = manifest_root.parent / f"{manifest_root.name}-chunks"
     keep_chunks = keep_chunks and not mp3_only
     effective_max_chars = max_chars
@@ -215,15 +223,7 @@ def render_audio(
         )
         chapter_chunk_plan.append(chunks)
         for chunk in chunks:
-            planned_manifest_chunks.append(
-                {
-                    "index": chunk.index,
-                    "heading": chunk.heading,
-                    "chapter": chapter.title,
-                    "chars": len(chunk.text),
-                    "text": chunk.text,
-                }
-            )
+            planned_manifest_chunks.append(_manifest_chunk(chunk, chapter))
             planned_chapter_indices.append(chapter_index)
         next_start_index += len(chunks)
     chapter_chunk_counts = [len(chunks) for chunks in chapter_chunk_plan]

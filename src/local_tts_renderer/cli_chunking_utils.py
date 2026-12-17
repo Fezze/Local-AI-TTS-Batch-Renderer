@@ -65,6 +65,8 @@ def flush_chunk_buffer(chunks: list[Chunk], chunk_index: int, heading: str | Non
 
 
 def chunk_paragraph_text(chunks: list[Chunk], heading: str | None, paragraph: str, max_chars: int, chunk_index: int) -> int:
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
     sentences = split_sentences(paragraph)
     if not sentences:
         return chunk_index
@@ -75,29 +77,26 @@ def chunk_paragraph_text(chunks: list[Chunk], heading: str | None, paragraph: st
         sentence_len = len(sentence)
         if current and current_len + 1 + sentence_len > max_chars:
             chunk_index = flush_chunk_buffer(chunks, chunk_index, heading, current)
-            current = [sentence]
-            current_len = sentence_len
-            continue
+            current = []
+            current_len = 0
 
         if sentence_len > max_chars:
-            if current:
-                chunk_index = flush_chunk_buffer(chunks, chunk_index, heading, current)
-                current = []
-                current_len = 0
-            words = sentence.split()
-            overflow: list[str] = []
-            overflow_len = 0
-            for word in words:
-                add_len = len(word) if not overflow else len(word) + 1
-                if overflow and overflow_len + add_len > max_chars:
-                    chunk_index = flush_chunk_buffer(chunks, chunk_index, heading, overflow)
-                    overflow = [word]
-                    overflow_len = len(word)
-                else:
-                    overflow.append(word)
-                    overflow_len += add_len
-            if overflow:
-                chunk_index = flush_chunk_buffer(chunks, chunk_index, heading, overflow)
+            # split_sentences has normalized all whitespace to single spaces.
+            start = 0
+            while start < sentence_len:
+                end = start + max_chars
+                if end < sentence_len:
+                    space = sentence.rfind(" ", start, end + 1)
+                    if space > start:
+                        end = space
+                chunks.append(Chunk(
+                    index=chunk_index, heading=heading, text=sentence[start:end],
+                    continues_word=start > 0 and sentence[start - 1] != " ",
+                ))
+                chunk_index += 1
+                start = end
+                if start < sentence_len and sentence[start] == " ":
+                    start += 1
             continue
 
         current.append(sentence)

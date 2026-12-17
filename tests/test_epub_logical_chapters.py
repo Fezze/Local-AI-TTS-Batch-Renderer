@@ -19,7 +19,7 @@ def make_epub(path, bodies, toc='', epub3=False, order=None):
         if toc:
             z.writestr('OPS/nav/toc.xhtml' if epub3 else 'OPS/nav/toc.ncx', toc)
         for name, body in bodies.items():
-            z.writestr('OPS/'+name, f'<html xmlns:epub="http://www.idpf.org/2007/ops"><body>{body}</body></html>')
+            z.writestr('OPS/'+name, body if isinstance(body, bytes) else f'<html xmlns:epub="http://www.idpf.org/2007/ops"><body>{body}</body></html>')
     return load_source(path)
 
 
@@ -69,9 +69,12 @@ def test_spine_order_wins_over_navigation_order(tmp_path):
     toc='<ncx><navMap><navPoint><navLabel><text>A</text></navLabel><content src="../a.xhtml"/></navPoint><navPoint><navLabel><text>B</text></navLabel><content src="../b.xhtml"/></navPoint></navMap></ncx>'
     doc=make_epub(tmp_path/'book.epub',{'a.xhtml':'<p>Alpha.</p>','b.xhtml':'<p>Beta.</p>'},toc,order=[1,0])
     assert [c.title for c in doc.chapters]==['B','A']
+    jobs, _, _ = build_jobs([doc.path], tmp_path / 'out', fresh=False)
+    assert [job.output_name for job in jobs] == ['01-B', '02-A']
 
 
-def test_legacy_entities_and_adjacent_chapter_headings_survive_batch_import(tmp_path):
+@pytest.mark.parametrize('stale_version', [2, 3])
+def test_legacy_entities_and_adjacent_chapter_headings_survive_batch_import(tmp_path, stale_version):
     source = tmp_path / 'book.epub'
     toc = '''<ncx><navMap><navPoint><navLabel><text>Part</text></navLabel>
     <navPoint><navLabel><text>Chapter One: Arrival</text></navLabel><content src="../one.xhtml"/></navPoint>
@@ -93,7 +96,7 @@ def test_legacy_entities_and_adjacent_chapter_headings_survive_batch_import(tmp_
     load_document_for_jobs(source, scan_cache, False, 0, 0)
     cache_path = next(scan_cache.glob('*.json'))
     stale = json.loads(cache_path.read_text(encoding='utf-8'))
-    stale['version'] = 2
+    stale['version'] = stale_version
     stale['document']['chapters'].pop(0)
     cache_path.write_text(json.dumps(stale), encoding='utf-8')
 
@@ -113,3 +116,68 @@ def test_unreadable_spine_item_reports_its_filename(tmp_path):
             'readable.xhtml': '<p>First chapter.</p>',
             'broken.xhtml': '<p>Unrecognized &unknownEntity; followed by omitted text.</p>',
         })
+
+
+def test_bodyless_xhtml_stops_batch_before_writing_a_partial_plan(tmp_path):
+    path = tmp_path / 'book.epub'
+    with pytest.raises(ValueError, match=r'OPS/broken\.xhtml.*missing <body>'):
+        make_epub(path, {'good.xhtml': '<p>First.</p>', 'broken.xhtml': b'<html><p>Second.</p></html>'})
+    out = tmp_path / 'out'
+    with pytest.raises(ValueError, match=r'OPS/broken\.xhtml'):
+        build_jobs([path], out, fresh=False)
+    assert not list(out.rglob('*.json'))
+
+
+@pytest.mark.parametrize('marker', ['epub:type="chapter"', 'role="doc-chapter"'])
+def test_explicit_chapter_after_part_title_survives_adjacent_headings(tmp_path, marker):
+    doc = make_epub(tmp_path / 'book.epub', {'all.xhtml': f'''
+        <h1>Part I</h1>
+        <section {marker}><h2>Arrival</h2><h3>At dawn</h3><p>First.</p></section>
+        <section {marker}><h2>Departure</h2><p>Second.</p></section>'''})
+    assert canonical(doc) == [
+        ('Part I', 'Part I', None),
+        ('Arrival', 'Arrival At dawn First.', None),
+        ('Departure', 'Departure Second.', None),
+    ]
+
+
+def test_explicit_chapter_keeps_existing_toc_label_and_group(tmp_path):
+    nav = '''<html><body><nav role="doc-toc"><ol><li><span>Part</span><ol>
+        <li><a href="../a.xhtml#chapter">Named chapter</a></li>
+        </ol></li></ol></nav></body></html>'''
+    doc = make_epub(tmp_path / 'book.epub', {'a.xhtml':
+        '<div id="chapter"><section role="doc-chapter"><h2>One</h2><p>Text.</p></section></div>'},
+        nav, epub3=True)
+    assert canonical(doc) == [('Named chapter', 'One Text.', 'Part')]
+
+
+@pytest.mark.parametrize('epub3', [False, True])
+def test_navigation_decodes_legacy_entities_and_reports_unknown_ones(tmp_path, epub3):
+    label = 'Chapter&nbsp;one &mdash; Arrival'
+    if epub3:
+        toc = f'''<html><body><nav role="doc-toc"><ol><li><a href="../a.xhtml">{label}</a></li>
+            </ol></nav></body></html>'''
+    else:
+        toc = f'''<ncx><navMap><navPoint><navLabel><text>{label}</text></navLabel>
+            <content src="../a.xhtml"/></navPoint></navMap></ncx>'''
+    bodies = {'a.xhtml': '<p>First.</p>'}
+    doc = make_epub(tmp_path / 'book.epub', bodies, toc, epub3)
+    assert doc.navigation[0].title == doc.chapters[0].title == 'Chapter\u00a0one — Arrival'
+    with pytest.raises(ValueError, match=r'OPS/nav/toc\.(ncx|xhtml)'):
+        make_epub(tmp_path / 'bad.epub', bodies, toc.replace('&nbsp;', '&unknownEntity;'), epub3)
+
+
+def test_nested_folders_and_root_chapters_share_spine_numbering(tmp_path):
+    toc = '''<html><body><nav role="doc-toc"><ol>
+        <li><span>Last</span><ol><li><a href="../d.xhtml">D</a></li></ol></li>
+        <li><a href="../c.xhtml">C</a></li>
+        <li><span>First</span><ol><li><a href="../b.xhtml">B</a></li>
+        <li><a href="../a.xhtml">A</a></li></ol></li>
+        </ol></nav></body></html>'''
+    path = tmp_path / 'book.epub'
+    make_epub(path, {f'{name}.xhtml': f'<p>{name}.</p>' for name in 'abcd'}, toc, epub3=True)
+    jobs, _, _ = build_jobs([path], tmp_path / 'out', fresh=False)
+    assert [(Path(j.output_subdir).as_posix(), j.output_name) for j in jobs] == [
+        ('book/01-First', '01-A'), ('book/01-First', '02-B'),
+        ('book', '02-C'), ('book/03-Last', '01-D'),
+    ]

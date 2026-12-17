@@ -131,7 +131,10 @@ def load_complete_manifest(
             return None
         if actual_chapter_runs and actual_chapter_runs[-1][0] == chapter:
             previous_title, previous_text = actual_chapter_runs[-1]
-            actual_chapter_runs[-1] = (previous_title, f"{previous_text} {normalized_text}")
+            separator = "" if chunk.get("continues_word") is True else " "
+            actual_chapter_runs[-1] = (previous_title, previous_text + separator + normalized_text)
+        elif chunk.get("continues_word"):
+            return None
         else:
             actual_chapter_runs.append((chapter, normalized_text))
 

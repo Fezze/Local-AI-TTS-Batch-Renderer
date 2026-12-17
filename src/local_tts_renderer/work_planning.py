@@ -65,7 +65,7 @@ def split_chapter_job(job: ChapterJob, chapter: SourceChapter, target: int,
         ranges = [(0, ranges[1][1]), *ranges[2:]]
     if len(ranges) == 1:
         return [job]
-    # Output stems must not acquire a suffix that with_suffix() can replace.
+    # Keep existing segmented audio names stable for resumed batches.
     segment_stem = job.output_name.replace(".", "-")
     return [replace(
         job,

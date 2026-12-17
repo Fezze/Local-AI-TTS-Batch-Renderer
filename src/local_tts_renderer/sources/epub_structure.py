@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import re
 import warnings
 import xml.etree.ElementTree as ET
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from ..document_helpers import clean_plain_text, join_group_path
 from .model import SourceChapter
+
+
+@dataclass(frozen=True)
+class _Heading:
+    start: int
+    end: int
+    title: str | None
+    explicit: bool
 
 
 class ChapterCollector:
@@ -32,13 +41,19 @@ class ChapterCollector:
             fragment_boundaries |= bool(fragment)
         # Multiple exact TOC targets define navigation. A lone entry point must
         # not hide chapter headings further inside the same resource.
-        if not fragment_boundaries or len(boundaries) == 1:
-            previous_heading_end = 0
-            for position, end, title in headings:
-                # Consecutive headings can be the number and title of one chapter.
-                if not boundaries or text[previous_heading_end:position].strip():
-                    boundaries.setdefault(position, (title, None))
-                previous_heading_end = max(previous_heading_end, end)
+        infer_headings = not fragment_boundaries or len(boundaries) == 1
+        whitespace = re.compile(r"\s*")
+        toc_starts = {whitespace.match(text, offset).end() for offset in boundaries}
+        previous_heading_end = 0
+        for heading in headings:
+            if not infer_headings and not heading.explicit:
+                continue
+            # A semantic chapter starts a new section even immediately after a
+            # part title. Keep the TOC label when it already marks that start.
+            if whitespace.match(text, heading.start).end() not in toc_starts:
+                if heading.explicit or not boundaries or text[previous_heading_end:heading.start].strip():
+                    boundaries.setdefault(heading.start, (heading.title or self.fallback_title, None))
+            previous_heading_end = max(previous_heading_end, heading.end)
         positions = sorted(boundaries)
         cursor = 0
         current = self.pending
@@ -59,10 +74,10 @@ class ChapterCollector:
         self.pending = current
 
 
-def _text_positions(body: ET.Element) -> tuple[str, dict[str, int], list[tuple[int, int, str]]]:
+def _text_positions(body: ET.Element) -> tuple[str, dict[str, int], list[_Heading]]:
     pieces: list[str] = []
     anchors: dict[str, int] = {}
-    headings: list[tuple[int, int, str]] = []
+    headings: list[_Heading] = []
     position = 0
 
     def append(value: str | None) -> None:
@@ -88,11 +103,11 @@ def _text_positions(body: ET.Element) -> tuple[str, dict[str, int], list[tuple[i
         heading_start = position
         is_heading = tag in {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}
         semantic = element.get('{http://www.idpf.org/2007/ops}type', '').split()
-        if not is_heading and ('chapter' in semantic or element.get('role') == 'doc-chapter'):
-            heading = next((child for child in element.iter() if child.tag.rsplit('}', 1)[-1] in {'h1', 'h2', 'h3'}), None)
+        explicit = 'chapter' in semantic or element.get('role') == 'doc-chapter'
+        if not is_heading and explicit:
+            heading = next((child for child in element.iter() if child.tag.rsplit('}', 1)[-1] in {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}), None)
             title = clean_plain_text(' '.join(heading.itertext())) if heading is not None else element.get('title')
-            if title:
-                headings.append((heading_start, heading_start, title))
+            headings.append(_Heading(heading_start, heading_start, title, explicit=True))
         append(element.text)
         for child in element:
             walk(child)
@@ -100,7 +115,7 @@ def _text_positions(body: ET.Element) -> tuple[str, dict[str, int], list[tuple[i
         if is_heading:
             title = clean_plain_text(' '.join(element.itertext()))
             if title:
-                headings.append((heading_start, position, title))
+                headings.append(_Heading(heading_start, position, title, explicit))
         if block:
             append('\n\n')
 

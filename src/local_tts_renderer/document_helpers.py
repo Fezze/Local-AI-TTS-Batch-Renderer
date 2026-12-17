@@ -81,30 +81,69 @@ def build_group_directory_map(chapters: list[SourceChapter]) -> dict[str, Path]:
     return mapping
 
 
+def _navigation_paths(
+    nodes: list[SourceNavigationNode],
+    selected_groups: set[str],
+) -> dict[str, tuple[tuple[int, str], ...]]:
+    paths = {}
+
+    def walk(level: list[SourceNavigationNode], parent: tuple[tuple[int, str], ...]) -> None:
+        for index, node in enumerate(level, start=1):
+            current = (*parent, (index, node.title))
+            group = join_group_path([title for _, title in current])
+            if group in selected_groups:
+                paths[group] = current if node.children else parent
+            if node.children:
+                walk(node.children, current)
+
+    walk(nodes, ())
+    return paths
+
+
 def build_group_directory_map_from_navigation(
     nodes: list[SourceNavigationNode],
     selected_groups: set[str],
 ) -> dict[str, Path]:
-    mapping: dict[str, Path] = {}
+    return {
+        group: Path(*(f"{index:02d}-{sanitize_filename_component(title)}" for index, title in parts))
+        for group, parts in _navigation_paths(nodes, selected_groups).items()
+    }
 
-    def walk(level_nodes: list[SourceNavigationNode], parent_titles: list[str], parent_dirs: list[str]) -> None:
-        for index, node in enumerate(level_nodes, start=1):
-            current_titles = [*parent_titles, node.title]
-            current_group = join_group_path(current_titles)
-            current_dir = f"{index:02d}-{sanitize_filename_component(node.title)}"
-            current_dirs = [*parent_dirs, current_dir]
-            if current_group in selected_groups:
-                mapping[current_group] = Path(*(current_dirs if node.children else parent_dirs))
-            if node.children:
-                walk(node.children, current_titles, current_dirs)
 
-    walk(nodes, [], [])
-    return mapping
+def build_output_layout(
+    chapters: list[SourceChapter], navigation: list[SourceNavigationNode],
+) -> tuple[dict[str, Path], dict[int, int]]:
+    """Number files and sibling folders by first appearance in reading order."""
+    if not navigation:
+        return build_group_directory_map(chapters), build_chapter_number_map(chapters)
+
+    paths = _navigation_paths(navigation, {c.group for c in chapters if c.group})
+    folders: dict[tuple[Path, str], Path] = {}
+    directories: dict[str, Path] = {}
+    numbers: dict[int, int] = {}
+    counters: dict[Path, int] = {}
+
+    def next_number(parent: Path) -> int:
+        counters[parent] = counters.get(parent, 0) + 1
+        return counters[parent]
+
+    for index, chapter in enumerate(chapters, start=1):
+        directory = Path()
+        if chapter.group:
+            for _, title in paths.get(chapter.group, ((0, chapter.group),)):
+                key = (directory, title)
+                if key not in folders:
+                    folders[key] = directory / f"{next_number(directory):02d}-{sanitize_filename_component(title)}"
+                directory = folders[key]
+            directories[chapter.group] = directory
+        numbers[index] = next_number(directory)
+    return directories, numbers
 
 
 __all__ = [
     "GROUP_PATH_SEPARATOR",
     "build_chapter_number_map",
+    "build_output_layout",
     "build_group_directory_map",
     "build_group_directory_map_from_navigation",
     "clean_plain_text",

@@ -4,6 +4,7 @@ import sys
 
 import pytest
 
+from local_tts_renderer.part_naming import manifest_path_for
 from local_tts_renderer.work_planning import natural_text_ranges, split_chapter_job
 from local_tts_renderer.sources.model import SourceChapter
 from local_tts_renderer.scheduler_jobs import build_jobs, build_worker_command, select_next_job
@@ -113,7 +114,7 @@ def test_dots_in_chapter_titles_do_not_collapse_segment_paths():
     chapter=SourceChapter('Mr. Example', 'First sentence.\n\nSecond sentence.\n\nThird sentence.')
     job=ChapterJob(Path('book.epub'),1,chapter.title,'book','01-Mr. Example',len(chapter.text),3)
     tasks=split_chapter_job(job,chapter,20,20)
-    manifests=[Path(task.output_name).with_suffix('.json') for task in tasks]
+    manifests=[manifest_path_for(Path(task.output_name)) for task in tasks]
     assert len(set(manifests))==len(tasks)==3
 
 

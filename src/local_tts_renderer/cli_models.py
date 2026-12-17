@@ -28,6 +28,7 @@ class Chunk:
     index: int
     heading: str | None
     text: str
+    continues_word: bool = False
 
 
 @dataclass

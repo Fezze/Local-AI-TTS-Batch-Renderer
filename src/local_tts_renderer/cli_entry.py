@@ -25,9 +25,8 @@ from .cli_runtime import (
     parse_args,
 )
 from .document_helpers import (
-    build_chapter_number_map,
     build_group_directory_map,
-    build_group_directory_map_from_navigation,
+    build_output_layout,
     sanitize_filename_component,
     slugify,
 )
@@ -85,10 +84,10 @@ def _audio_metadata_from_source(document: SourceDocument) -> AudioMetadata:
 
 
 def _group_directory_map_for_source(document: SourceDocument) -> dict[str, Path]:
-    selected_groups = {chapter.group for chapter in document.chapters if chapter.group}
-    if document.navigation:
-        return build_group_directory_map_from_navigation(document.navigation, selected_groups)
-    return build_group_directory_map(document.chapters)
+    if not document.navigation:
+        return build_group_directory_map(document.chapters)
+    directories, _ = build_output_layout(document.chapters, document.navigation)
+    return directories
 
 
 def initialize_session(args, output_dir):
@@ -227,7 +226,6 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
             document = SourceDocument(path=document.path, metadata=document.metadata, chapters=chapters, navigation=document.navigation)
         print(json.dumps({"event": "document_metrics", "preparation_seconds": time.monotonic() - prepared_at}), flush=True)
         audio_metadata = _audio_metadata_from_source(document)
-        group_dir_map = _group_directory_map_for_source(document)
 
         output_root_base = output_dir / slugify(source_path.stem)
         if args.chapter_index is not None:
@@ -242,7 +240,8 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
                     print(str(exc), file=sys.stderr)
                     return 2
             chapter_group = original_chapter.group
-            chapter_position = args.chapter_index if document.navigation else build_chapter_number_map(chapters)[args.chapter_index]
+            group_dir_map, chapter_numbers = build_output_layout(chapters, document.navigation)
+            chapter_position = chapter_numbers[args.chapter_index]
             chapter_title = original_chapter.title
             output_name = args.output_name or f"{chapter_position:02d}-{sanitize_filename_component(chapter_title)}"
             chapter_subdir = Path(args.output_subdir) if args.output_subdir else Path()
@@ -290,7 +289,7 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
                 chapters=chapters,
                 base_output_dir=output_dir,
                 output_root=output_root,
-                group_dir_map=group_dir_map,
+                group_dir_map=_group_directory_map_for_source(document),
                 voice=args.voice,
                 lang=args.lang,
                 trim_mode=args.trim_mode,

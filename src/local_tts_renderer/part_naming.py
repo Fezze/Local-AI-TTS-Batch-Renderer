@@ -1,7 +1,17 @@
 """Shared chapter/part numbering for planned work and rendered audio."""
 import re
+from pathlib import Path
 
 from .document_helpers import sanitize_filename_component
+
+
+def manifest_path_for(stem: Path) -> Path:
+    """An output stem may contain periods that are part of the title."""
+    return stem.with_name(stem.name + ".json")
+
+
+def checkpoint_path_for(stem: Path) -> Path:
+    return stem.with_name(stem.name + ".resume.json")
 
 
 def split_numbered_title(stem: str) -> tuple[str, str] | None:

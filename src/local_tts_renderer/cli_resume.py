@@ -283,7 +283,7 @@ def validate_resume_plan(
         raise _checkpoint_error(checkpoint_path, "completed work exceeds the current chunk plan.")
 
     stored_chunks = state["manifest_chunks"]
-    manifest_keys = ("index", "heading", "chapter", "chars", "text")
+    manifest_keys = ("index", "heading", "chapter", "chars", "text", "continues_word")
     for position, (stored, expected) in enumerate(
         zip(stored_chunks, planned_chunks[:completed_chunks], strict=True),
         start=1,

@@ -12,9 +12,9 @@ import tempfile
 import time
 from pathlib import Path
 
+from .part_naming import checkpoint_path_for, manifest_path_for
 from .document_helpers import (
-    build_group_directory_map,
-    build_group_directory_map_from_navigation,
+    build_output_layout,
     sanitize_filename_component,
     slugify,
 )
@@ -62,8 +62,8 @@ def reset_job_for_fresh_run(output_dir: Path, job: ChapterJob) -> tuple[Path, ..
     return reset_render_artifacts(
         base_output_dir=output_dir,
         output_root=output_root,
-        manifest_path=manifest_root.with_suffix(".json"),
-        checkpoint_path=manifest_root.with_suffix(".resume.json"),
+        manifest_path=manifest_path_for(manifest_root),
+        checkpoint_path=checkpoint_path_for(manifest_root),
         chunk_dir=manifest_root.parent / f"{manifest_root.name}-chunks",
         final_stem_override=job.output_name,
         include_manifest=True,
@@ -71,7 +71,7 @@ def reset_job_for_fresh_run(output_dir: Path, job: ChapterJob) -> tuple[Path, ..
 
 
 def _load_pinned_render_max_chars(output_dir: Path, job: ChapterJob) -> int | None:
-    checkpoint_path = (output_dir / job.output_subdir / job.output_name).with_suffix(".resume.json")
+    checkpoint_path = checkpoint_path_for(output_dir / job.output_subdir / job.output_name)
     state = read_untrusted_resume_state(checkpoint_path)
     value = state.get("render_max_chars") if state else None
     return value if type(value) is int and value > 0 else None
@@ -178,26 +178,15 @@ def build_jobs(
                 f"elapsed={time.time() - source_started:.1f}s",
                 flush=True,
             )
-        group_dir_map = build_group_directory_map(document.chapters)
-        root_title_index_map: dict[str, int] = {}
-        used_output_names: dict[str, set[str]] = {}
-        if document.navigation:
-            toc_started = time.time()
-            if not cache_hit:
-                print(
-                    f"[batch:scan] navigation_loaded path={source_path} nodes={len(document.navigation)} "
-                    f"elapsed={time.time() - toc_started:.1f}s",
-                    flush=True,
-                )
-            group_dir_map = build_group_directory_map_from_navigation(
-                document.navigation,
-                {chapter.group for chapter in chapters if chapter.group},
+        layout_started = time.time()
+        group_dir_map, chapter_numbers = build_output_layout(chapters, document.navigation)
+        if document.navigation and not cache_hit:
+            print(
+                f"[batch:scan] navigation_loaded path={source_path} nodes={len(document.navigation)} "
+                f"elapsed={time.time() - layout_started:.1f}s",
+                flush=True,
             )
-            for index, node in enumerate(document.navigation, start=1):
-                root_title_index_map.setdefault(sanitize_filename_component(node.title), index)
         source_slug = slugify(source_path.stem)
-        local_counters: dict[str, int] = {}
-        root_slot_counter = 0
         source_jobs_before = len(jobs)
         source_skipped_before = len(skipped)
         completion_cache: CompletionCache = {}
@@ -205,21 +194,8 @@ def build_jobs(
             title_component = sanitize_filename_component(chapter.title)
             output_subdir = Path(source_slug)
             if chapter.group:
-                output_subdir = output_subdir / group_dir_map.get(chapter.group, Path(sanitize_filename_component(chapter.group)))
-                output_subdir_key = str(output_subdir)
-                local_counters[output_subdir_key] = local_counters.get(output_subdir_key, 0) + 1
-                chapter_number = local_counters[output_subdir_key]
-            else:
-                chapter_number = root_title_index_map.get(title_component)
-                if chapter_number is None:
-                    root_slot_counter += 1
-                    chapter_number = root_slot_counter
-            output_name = f"{chapter_number:02d}-{title_component}"
-            subdir_key = str(output_subdir)
-            used = used_output_names.setdefault(subdir_key, set())
-            if output_name in used:
-                output_name = f"{output_name}-c{chapter_index:03d}"
-            used.add(output_name)
+                output_subdir /= group_dir_map[chapter.group]
+            output_name = f"{chapter_numbers[chapter_index]:02d}-{title_component}"
             debug_log(
                 debug,
                 f"job_candidate source={source_path.name} chapter_index={chapter_index} "
@@ -252,7 +228,7 @@ def build_jobs(
                 skipped.append(job)
             else:
                 # Keep an existing unsplit checkpoint resumable under its original identity.
-                checkpoint = (output_dir / job.output_subdir / job.output_name).with_suffix(".resume.json")
+                checkpoint = checkpoint_path_for(output_dir / job.output_subdir / job.output_name)
                 ranges = duration_text_ranges(chapter.text, duration_settings) if duration_settings else None
                 tasks = [job] if checkpoint.exists() else split_chapter_job(
                     job, chapter, job_max_chars or 0, effective_max_chars, ranges=ranges)
