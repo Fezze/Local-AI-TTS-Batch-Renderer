@@ -1,8 +1,11 @@
+import json
 from pathlib import Path
 import zipfile
 
 import pytest
 
+from local_tts_renderer.scheduler_jobs import build_jobs
+from local_tts_renderer.scheduler_scan import load_document_for_jobs
 from local_tts_renderer.sources import load_source
 
 
@@ -66,3 +69,47 @@ def test_spine_order_wins_over_navigation_order(tmp_path):
     toc='<ncx><navMap><navPoint><navLabel><text>A</text></navLabel><content src="../a.xhtml"/></navPoint><navPoint><navLabel><text>B</text></navLabel><content src="../b.xhtml"/></navPoint></navMap></ncx>'
     doc=make_epub(tmp_path/'book.epub',{'a.xhtml':'<p>Alpha.</p>','b.xhtml':'<p>Beta.</p>'},toc,order=[1,0])
     assert [c.title for c in doc.chapters]==['B','A']
+
+
+def test_legacy_entities_and_adjacent_chapter_headings_survive_batch_import(tmp_path):
+    source = tmp_path / 'book.epub'
+    toc = '''<ncx><navMap><navPoint><navLabel><text>Part</text></navLabel>
+    <navPoint><navLabel><text>Chapter One: Arrival</text></navLabel><content src="../one.xhtml"/></navPoint>
+    <navPoint><navLabel><text>Chapter Two: Departure</text></navLabel><content src="../two.xhtml"/></navPoint>
+    </navPoint></navMap></ncx>'''
+    doc = make_epub(source, {
+        'one.xhtml': '<h3>Chapter One</h3><div>&nbsp;</div><h3>Arrival</h3>'
+                     '<p>They&nbsp;arrived &mdash; at last.</p>',
+        'two.xhtml': '<h3>Chapter Two</h3><h3>Departure</h3><p>They left.</p>',
+    }, toc)
+    expected = [
+        ('Chapter One: Arrival', 'Chapter One Arrival They arrived — at last.', 'Part'),
+        ('Chapter Two: Departure', 'Chapter Two Departure They left.', 'Part'),
+    ]
+    assert canonical(doc) == expected
+
+    output = tmp_path / 'out'
+    scan_cache = output / '.cache' / 'source-scan'
+    load_document_for_jobs(source, scan_cache, False, 0, 0)
+    cache_path = next(scan_cache.glob('*.json'))
+    stale = json.loads(cache_path.read_text(encoding='utf-8'))
+    stale['version'] = 2
+    stale['document']['chapters'].pop(0)
+    cache_path.write_text(json.dumps(stale), encoding='utf-8')
+
+    jobs, skipped, caches = build_jobs([source], output, fresh=False)
+    assert not skipped
+    assert [(job.chapter_title, Path(job.output_subdir).parts[-1]) for job in jobs] == [
+        ('Chapter One: Arrival', '01-Part'),
+        ('Chapter Two: Departure', '01-Part'),
+    ]
+    cached = json.loads(caches[source].read_text(encoding='utf-8'))
+    assert [(c['title'], ' '.join(c['text'].split()), c['group']) for c in cached] == expected
+
+
+def test_unreadable_spine_item_reports_its_filename(tmp_path):
+    with pytest.raises(ValueError, match=r'Cannot read EPUB spine item OPS/broken\.xhtml'):
+        make_epub(tmp_path / 'book.epub', {
+            'readable.xhtml': '<p>First chapter.</p>',
+            'broken.xhtml': '<p>Unrecognized &unknownEntity; followed by omitted text.</p>',
+        })

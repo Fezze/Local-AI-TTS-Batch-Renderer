@@ -12,7 +12,7 @@ from .sources import MarkdownIngestOptions, SourceLoadOptions, load_source
 from .sources.model import SourceChapter, SourceDocument, SourceMetadata, SourceNavigationNode
 
 
-SOURCE_SCAN_CACHE_VERSION = 2
+SOURCE_SCAN_CACHE_VERSION = 3
 
 
 def _navigation_to_payload(nodes: list[SourceNavigationNode]) -> list[dict[str, object]]:

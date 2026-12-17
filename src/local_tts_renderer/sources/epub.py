@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-import zipfile
+import re
 import xml.etree.ElementTree as ET
+import zipfile
+from html.entities import name2codepoint
 from pathlib import Path
+from xml.parsers.expat import errors as xml_errors
 
 from ..document_helpers import clean_plain_text, join_group_path
 from .model import SourceChapter, SourceDocument, SourceMetadata, SourceNavigationNode
@@ -13,10 +16,30 @@ from .epub_structure import ChapterCollector
 
 
 SUPPORTED_SUFFIXES = frozenset({".epub"})
+_HTML_ENTITY = re.compile(rb"<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|&([A-Za-z][A-Za-z0-9]*);", re.DOTALL)
 
 
 def can_load(path: Path) -> bool:
     return path.suffix.lower() in SUPPORTED_SUFFIXES
+
+
+def _xml_character_reference(match: re.Match[bytes]) -> bytes:
+    name = match[1]
+    if name is not None:
+        codepoint = name2codepoint.get(name.decode("ascii"))
+        if codepoint is not None:
+            return f"&#{codepoint};".encode("ascii")
+    return match[0]
+
+
+def _parse_spine_document(data: bytes) -> ET.Element:
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError as exc:
+        if exc.code != xml_errors.codes[xml_errors.XML_ERROR_UNDEFINED_ENTITY]:
+            raise
+    # Legacy EPUBs sometimes use HTML entities without declaring them in XHTML.
+    return ET.fromstring(_HTML_ENTITY.sub(_xml_character_reference, data))
 
 
 def load_epub_toc_from_path(path: Path) -> list[TocNode]:
@@ -58,9 +81,9 @@ def extract_epub_chapters_dynamic(path: Path) -> list[SourceChapter]:
             if not is_document and not item_path.lower().endswith((".xhtml", ".html", ".htm", ".xml")):
                 continue
             try:
-                doc = ET.fromstring(archive.read(item_path))
-            except ET.ParseError:
-                continue
+                doc = _parse_spine_document(archive.read(item_path))
+            except ET.ParseError as exc:
+                raise ValueError(f"Cannot read EPUB spine item {item_path} in {path}: {exc}") from exc
             body = doc.find(".//{*}body")
             if body is None:
                 continue

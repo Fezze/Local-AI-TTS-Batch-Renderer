@@ -33,10 +33,12 @@ class ChapterCollector:
         # Multiple exact TOC targets define navigation. A lone entry point must
         # not hide chapter headings further inside the same resource.
         if not fragment_boundaries or len(boundaries) == 1:
-            for position, title in headings:
-                if boundaries and not text[:position].strip():
-                    continue
-                boundaries.setdefault(position, (title, None))
+            previous_heading_end = 0
+            for position, end, title in headings:
+                # Consecutive headings can be the number and title of one chapter.
+                if not boundaries or text[previous_heading_end:position].strip():
+                    boundaries.setdefault(position, (title, None))
+                previous_heading_end = max(previous_heading_end, end)
         positions = sorted(boundaries)
         cursor = 0
         current = self.pending
@@ -57,10 +59,10 @@ class ChapterCollector:
         self.pending = current
 
 
-def _text_positions(body: ET.Element) -> tuple[str, dict[str, int], list[tuple[int, str]]]:
+def _text_positions(body: ET.Element) -> tuple[str, dict[str, int], list[tuple[int, int, str]]]:
     pieces: list[str] = []
     anchors: dict[str, int] = {}
-    headings: list[tuple[int, str]] = []
+    headings: list[tuple[int, int, str]] = []
     position = 0
 
     def append(value: str | None) -> None:
@@ -83,20 +85,22 @@ def _text_positions(body: ET.Element) -> tuple[str, dict[str, int], list[tuple[i
             anchors.setdefault(identifier, position)
         if tag == 'a' and element.get('name'):
             anchors.setdefault(element.attrib['name'], position)
+        heading_start = position
+        is_heading = tag in {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}
         semantic = element.get('{http://www.idpf.org/2007/ops}type', '').split()
-        if tag in {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}:
-            title = clean_plain_text(' '.join(element.itertext()))
-            if title:
-                headings.append((position, title))
-        elif 'chapter' in semantic or element.get('role') == 'doc-chapter':
+        if not is_heading and ('chapter' in semantic or element.get('role') == 'doc-chapter'):
             heading = next((child for child in element.iter() if child.tag.rsplit('}', 1)[-1] in {'h1', 'h2', 'h3'}), None)
             title = clean_plain_text(' '.join(heading.itertext())) if heading is not None else element.get('title')
             if title:
-                headings.append((position, title))
+                headings.append((heading_start, heading_start, title))
         append(element.text)
         for child in element:
             walk(child)
             append(child.tail)
+        if is_heading:
+            title = clean_plain_text(' '.join(element.itertext()))
+            if title:
+                headings.append((heading_start, position, title))
         if block:
             append('\n\n')
 

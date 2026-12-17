@@ -172,7 +172,10 @@ and headings. Unmarked continuation files stay in the preceding section; a file
 boundary alone no longer creates a chapter. If no structural markers exist, the
 text remains one logical section. A single navigation link does not hide later
 chapter headings, and an empty chapter anchor can introduce text in the next file.
-Inline emphasis stays inside its paragraph.
+Adjacent headings for a chapter number and title stay with the same chapter.
+Inline emphasis stays inside its paragraph. Common HTML entities such as
+`&nbsp;` are supported in legacy EPUB chapter files. An unreadable XHTML spine
+item stops the scan with its filename so it cannot produce a partial audiobook.
 
 Batch workers split long chapters ahead of rendering into tasks estimated to
 produce approximately 30 minutes of audio. The default `--job-max-chars auto`
