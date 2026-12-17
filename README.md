@@ -96,8 +96,10 @@ an additional source-path hash and can be regenerated automatically.
 Batch `--worker-progress-timeout-seconds N` optionally retries a renderer that
 finishes no further chunks for N seconds after rendering starts. Its default is
 `0` (disabled). Repeated heartbeats with the same completed count do not reset it;
-an increasing completed count does. The limit also applies while publishing audio
-parts, so allow enough time for slow encoding. Existing silence and bootstrap
+an increasing completed count does. When this timeout is enabled, each worker
+reports every completed chunk after writing its audio, even with heartbeats
+disabled. The limit also applies while publishing audio parts, so allow enough
+time for slow encoding. Existing silence and bootstrap
 limits remain separate. Timeout logs distinguish `no_progress` from `silence`.
 
 ## Persistent model sessions
@@ -115,8 +117,10 @@ bash scripts/start-batch.sh --input book.epub --gpu-workers 2 --cpu-workers 1 --
 
 Persistent workers read a content-addressed document snapshot prepared by the batch
 scan, including metadata and navigation, and retain only the latest document in
-memory. The existing chapter cache remains available. A failed session is discarded;
-retry starts a new process and resumes the task's validated checkpoint. Idle sessions
+memory. The planner verifies existing snapshots and atomically rebuilds damaged
+copies on the next scan. The existing chapter cache remains available. A failed
+session is discarded. A retry starts only after the previous process has exited
+and resumes the task's validated checkpoint. Idle sessions
 do not trigger progress timeouts. Interrupting a batch also closes idle sessions.
 Sessions retain model memory while idle, until their worker thread exits.
 

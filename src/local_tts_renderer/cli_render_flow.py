@@ -27,7 +27,7 @@ from .cli_resume import (
     save_resume_state,
     validate_resume_plan,
 )
-from .cli_runtime import start_progress_heartbeat
+from .cli_runtime import report_chunk_completed, start_progress_heartbeat
 from .sources.model import SourceChapter as Chapter
 
 CREATE_AUDIO_WITH_RETRY = create_audio_with_retry
@@ -36,6 +36,13 @@ TERMINATION_REQUESTED = threading.Event()
 
 def request_termination() -> None:
     TERMINATION_REQUESTED.set()
+
+
+def check_termination() -> None:
+    # Consume the request only when the caller is actually stopping.
+    if TERMINATION_REQUESTED.is_set():
+        TERMINATION_REQUESTED.clear()
+        raise KeyboardInterrupt
 
 
 def _manifest_chunk(chunk: Chunk, chapter: Chapter) -> dict:
@@ -55,8 +62,6 @@ def render_chunk_audio(
     kokoro,
     chunk: Chunk,
     chapter: Chapter,
-    chapter_index: int,
-    total_chapters: int,
     position_in_chapter: int,
     total_chapter_chunks: int,
     voice: str,
@@ -66,14 +71,8 @@ def render_chunk_audio(
     silence_ms: int,
     keep_chunks: bool,
     chunk_dir: Path,
-    progress_state: dict,
     expected_sample_rate: int | None,
 ) -> tuple[np.ndarray, int, dict]:
-    progress_state["completed_chunks"] += 1
-    completed_chunks = progress_state["completed_chunks"]
-    total_chunks = progress_state["total_chunks"]
-    chunk_started_at = time.time()
-
     create_audio = CREATE_AUDIO_WITH_RETRY
     audio_parts, current_rate = create_audio(kokoro=kokoro, text=chunk.text, voice=voice, speed=speed, lang=lang, trim_mode=trim_mode)
     audio = np.concatenate(audio_parts)
@@ -91,20 +90,6 @@ def render_chunk_audio(
 
     manifest_chunk = _manifest_chunk(chunk, chapter)
 
-    elapsed = progress_state["elapsed_offset"] + (time.time() - progress_state["started_at"])
-    display_completed = min(completed_chunks, total_chunks) if total_chunks else completed_chunks
-    avg_per_chunk = elapsed / completed_chunks if completed_chunks else 0.0
-    eta_seconds = avg_per_chunk * max(total_chunks - display_completed, 0)
-    chunk_elapsed = time.time() - chunk_started_at
-    percent = (display_completed / total_chunks) * 100 if total_chunks else 100.0
-    should_log = total_chunks <= 3 or position_in_chapter == 1 or position_in_chapter == total_chapter_chunks or chunk_elapsed >= 1.0
-    if should_log:
-        print(
-            f"[{display_completed}/{total_chunks}] {percent:5.1f}% "
-            f"chapter={chapter_index}/{total_chapters} chunk={chunk.index} chars={len(chunk.text)} "
-            f"chunk_time={chunk_elapsed:.1f}s elapsed={elapsed:.1f}s eta={eta_seconds:.1f}s",
-            flush=True,
-        )
     return audio, current_rate, manifest_chunk
 
 
@@ -164,7 +149,7 @@ def render_audio(
     fresh: bool = False,
     model_identity: dict[str, object] | str | None = None,
 ) -> dict:
-    TERMINATION_REQUESTED.clear()
+    check_termination()
     manifest_root = output_root / final_stem_override if final_stem_override else output_root
     manifest_path = manifest_path_for(manifest_root)
     checkpoint_path = checkpoint_path_for(manifest_root)
@@ -349,12 +334,12 @@ def render_audio(
                 )
             print(json.dumps({"chapter_start": True, "chapter_index": chapter_index, "chapter_title": chapter.title, "chunk_count": len(chapter_chunks)}), flush=True)
             for position_in_chapter, chunk in enumerate(chapter_chunks, start=1):
+                check_termination()
+                chunk_started_at = time.time()
                 audio, current_rate, manifest_chunk = render_chunk_audio(
                     kokoro=kokoro,
                     chunk=chunk,
                     chapter=chapter,
-                    chapter_index=chapter_index,
-                    total_chapters=total_chapters,
                     position_in_chapter=position_in_chapter,
                     total_chapter_chunks=len(chapter_chunks),
                     voice=voice,
@@ -364,7 +349,6 @@ def render_audio(
                     silence_ms=silence_ms,
                     keep_chunks=keep_chunks,
                     chunk_dir=chunk_dir,
-                    progress_state=progress_state,
                     expected_sample_rate=sample_rate,
                 )
                 if sample_rate is None:
@@ -395,8 +379,9 @@ def render_audio(
                 manifest_chunks.append(manifest_chunk)
                 next_chunk_index = chunk.index + 1
                 next_chapter_index = chapter_index if next_chunk_index <= chapter_end_index else chapter_index + 1
-                if TERMINATION_REQUESTED.is_set():
-                    raise KeyboardInterrupt
+                report_chunk_completed(progress_state, chunk, chunk_started_at, total_chapters,
+                                       position_in_chapter, len(chapter_chunks))
+                check_termination()
                 if max_part_samples is not None and current_writer.samples_written >= max_part_samples:
                     has_more_chunks_in_chapter = next_chunk_index <= chapter_end_index
                     output_parts.append(

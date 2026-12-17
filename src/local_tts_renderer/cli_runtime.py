@@ -13,6 +13,7 @@ from pathlib import Path
 import requests
 
 from .cli_models import (
+    Chunk,
     DEFAULT_HEARTBEAT_SECONDS,
     DEFAULT_LANG,
     DEFAULT_MAX_CHARS,
@@ -159,6 +160,35 @@ def enable_windows_espeak_fallback() -> None:
     espeak_api.EspeakAPI.__init__ = patched_init
     espeak_api.EspeakAPI._delete = staticmethod(patched_delete)
     espeak_api.EspeakAPI._local_tts_patch_enabled = True
+
+
+def report_chunk_completed(
+    progress_state: dict, chunk: Chunk, chunk_started_at: float, total_chapters: int,
+    position_in_chapter: int, total_chapter_chunks: int,
+) -> None:
+    """Only report completed audio after a successful writer call."""
+    progress_state["completed_chunks"] += 1
+    completed_chunks = progress_state["completed_chunks"]
+    total_chunks = progress_state["total_chunks"]
+    chapter_index = progress_state["chapter_index"]
+    elapsed = progress_state["elapsed_offset"] + (time.time() - progress_state["started_at"])
+    display_completed = min(completed_chunks, total_chunks) if total_chunks else completed_chunks
+    avg_per_chunk = elapsed / completed_chunks if completed_chunks else 0.0
+    eta_seconds = avg_per_chunk * max(total_chunks - display_completed, 0)
+    chunk_elapsed = time.time() - chunk_started_at
+    percent = (display_completed / total_chunks) * 100 if total_chunks else 100.0
+    should_log = (
+        os.environ.get("LOCAL_TTS_REPORT_EACH_CHUNK") == "1"
+        or total_chunks <= 3 or position_in_chapter in (1, total_chapter_chunks)
+        or chunk_elapsed >= 1.0
+    )
+    if should_log:
+        print(
+            f"[{display_completed}/{total_chunks}] {percent:5.1f}% "
+            f"chapter={chapter_index}/{total_chapters} chunk={chunk.index} chars={len(chunk.text)} "
+            f"chunk_time={chunk_elapsed:.1f}s elapsed={elapsed:.1f}s eta={eta_seconds:.1f}s",
+            flush=True,
+        )
 
 
 def start_progress_heartbeat(progress_state: dict, interval_seconds: float) -> tuple[threading.Event, threading.Thread | None]:

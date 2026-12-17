@@ -13,7 +13,7 @@ from .input_paths import expand_pattern, validate_source_outputs
 from .cli_models import PartialRunComplete
 from .cli_presentation import print_chapter_summary, print_output_structure_preview, print_toc_tree
 from .cli_models import AudioMetadata
-from .cli_render_flow import render_audio, request_termination
+from .cli_render_flow import check_termination, render_audio, request_termination
 from .cli_runtime import (
     configure_onnx_provider,
     configure_runtime_temp_dir,
@@ -97,6 +97,7 @@ def initialize_session(args, output_dir):
     model_dir = Path(args.model_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     model_path, voices_path = ensure_model_files(model_dir)
+    check_termination()
     model_identity = {
         "model": {"name": model_path.name, "size": model_path.stat().st_size},
         "voices": {"name": voices_path.name, "size": voices_path.stat().st_size},
@@ -108,6 +109,7 @@ def initialize_session(args, output_dir):
     KokoroClass = get_kokoro_class()
     print("[run:bootstrap] creating kokoro session...", flush=True)
     kokoro = KokoroClass(str(model_path), str(voices_path))
+    check_termination()
     if getattr(args, "_persistent_worker", False):
         from .worker_tokenizer import reuse_phonemizer
         reuse_phonemizer(kokoro)
@@ -202,6 +204,7 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
         flush=True,
     )
     kokoro, model_identity = runtime if runtime is not None else initialize_session(args, output_dir)
+    check_termination()
 
     for source_path in inputs:
         prepared_at = time.monotonic()

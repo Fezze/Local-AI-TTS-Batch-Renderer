@@ -19,7 +19,10 @@ def summarize_job_failure(job_log: Path) -> str | None:
 
 
 def print_final_job_failure(worker: WorkerConfig, job: ChapterJob, job_log: Path) -> None:
-    summary = summarize_job_failure(job_log)
+    try:
+        summary = summarize_job_failure(job_log)
+    except OSError as exc:
+        summary = f"Cannot read job log: {exc}"
     if summary:
         print(f"[batch:error] worker={worker.name} chapter={job.chapter_index} detail={summary}", flush=True)
     print(f"[batch:error] worker={worker.name} chapter={job.chapter_index} log={job_log}", flush=True)

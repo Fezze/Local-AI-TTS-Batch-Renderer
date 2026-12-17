@@ -9,7 +9,7 @@ import threading
 import time
 
 from . import cli_entry
-from .cli_render_flow import request_termination
+from .cli_render_flow import check_termination, request_termination
 from .scheduler_logging import PROGRESS_RE
 from .worker_snapshot import SnapshotReader
 from .worker_metrics import current_rss_bytes
@@ -65,23 +65,24 @@ def serve(commands, output):
             job_id, attempt = command['job_id'], command['attempt']
             started = time.monotonic()
             try:
+                active = True
                 sys.argv = ['worker', *command['argv']]
                 with redirect_stdout(EventOutput(emit)):
                     args = cli_entry.parse_args()
                     args._persistent_worker = True
                     if runtime is None:
                         runtime = cli_entry.initialize_session(args, Path(args.output_dir).resolve())
+                        check_termination()
                         emit('ready', initialization_seconds=time.monotonic() - started,
                              providers=runtime[0].sess.get_providers(), pid=os.getpid())
                     else:
                         emit('ready', initialization_seconds=0.0, reused=True, pid=os.getpid(),
                              providers=runtime[0].sess.get_providers())
-                    if stopping:
-                        break
+                    check_termination()
                     prepared = time.monotonic()
                     document = snapshots.load(command['snapshot'], args.input[0])
                     preparation_seconds = time.monotonic() - prepared
-                    active = True
+                    check_termination()
                     result = cli_entry.main(args, runtime=runtime, source_document=document)
                     active = False
                 emit('result', returncode=result, preparation_seconds=preparation_seconds,

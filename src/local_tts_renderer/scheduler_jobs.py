@@ -56,6 +56,21 @@ def cpu_allowed_chunk_budget(statuses: dict[str, WorkerStatus], worker_name: str
     return max(1, 1 + int(idle_seconds // CPU_IDLE_STEP_SECONDS))
 
 
+def cpu_idle_wait_seconds(
+    pending_jobs: list[ChapterJob], idle_since: float, cpu_max_chars: int,
+) -> float | None:
+    """Wake when the smallest waiting CPU job fits the growing chunk budget."""
+    required = min(
+        (job.estimated_chunks for job in pending_jobs
+         if job.preferred_provider in (None, "CPUExecutionProvider") and job.estimated_chars <= cpu_max_chars),
+        default=None,
+    )
+    if required is None:
+        return None
+    eligible_at = idle_since + (required - 1) * CPU_IDLE_STEP_SECONDS
+    return max(0.01, eligible_at - time.time())
+
+
 def reset_job_for_fresh_run(output_dir: Path, job: ChapterJob) -> tuple[Path, ...]:
     output_root = output_dir / job.output_subdir
     manifest_root = output_root / job.output_name
