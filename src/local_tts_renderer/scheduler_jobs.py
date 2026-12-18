@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
-from itertools import repeat
-import multiprocessing
 import os
 import re
 import shutil
@@ -29,6 +26,8 @@ from .defaults import (
     DEFAULT_GPU_LARGE_CHAPTER_ESTIMATED_CHUNKS,
     DEFAULT_GPU_LARGE_CHAPTER_MIN_CHARS,
 )
+from .scheduler_pipeline import source_plans
+from .scheduler_queue import PendingJobs, select_list, is_short_section_title
 from .scheduler_logging import debug_log
 from .worker_snapshot import save_snapshot
 from .scheduler_completion import CompletionCache, is_job_complete
@@ -42,7 +41,6 @@ from .work_plan_state import preserve_work_plan
 from .scheduler_types import (
     CPU_IDLE_STEP_SECONDS,
     DEFAULT_MAX_CHARS,
-    SHORT_SECTION_KEYWORDS,
     ChapterJob,
     WorkerConfig,
     WorkerStatus,
@@ -59,10 +57,10 @@ def cpu_allowed_chunk_budget(statuses: dict[str, WorkerStatus], worker_name: str
 
 
 def cpu_idle_wait_seconds(
-    pending_jobs: list[ChapterJob], idle_since: float, cpu_max_chars: int,
+    pending_jobs: list[ChapterJob] | PendingJobs, idle_since: float, cpu_max_chars: int,
 ) -> float | None:
     """Wake when the smallest waiting CPU job fits the growing chunk budget."""
-    required = min(
+    required = pending_jobs.required_chunks() if isinstance(pending_jobs, PendingJobs) else min(
         (job.estimated_chunks for job in pending_jobs
          if job.preferred_provider in (None, "CPUExecutionProvider") and job.estimated_chars <= cpu_max_chars),
         default=None,
@@ -117,35 +115,18 @@ def build_jobs(
     duration_settings = (duration_plan_settings(max_part_minutes, speed, silence_ms, effective_max_chars)
                          if job_max_chars is None else None)
     validate_source_outputs(inputs)
-    scan_workers = min(os.cpu_count() or 1, len(inputs))
-    if scan_workers > 1:
-        with ProcessPoolExecutor(
-            max_workers=scan_workers,
-            mp_context=multiprocessing.get_context("spawn"),
-        ) as executor:
-            source_results = executor.map(
-                build_jobs_for_source,
-                inputs,
-                repeat(output_dir),
-                repeat(fresh),
-                repeat(debug),
-                repeat(force),
-                repeat(md_single_chapter),
-                repeat(max_chapter_chars),
-                repeat(md_chapter_heading_level),
-                repeat(job_max_chars),
-                repeat(max_chars),
-                repeat(max_phoneme_chars),
-                repeat(max_part_minutes), repeat(speed), repeat(silence_ms), repeat(render_settings),
-            )
-            results = list(source_results)
-        jobs = [job for source_jobs, _, _ in results for job in source_jobs]
-        skipped = [job for _, source_skipped, _ in results for job in source_skipped]
-        chapter_cache_map = {
-            source_path: cache_path
-            for _, _, source_cache_map in results
-            for source_path, cache_path in source_cache_map.items()
-        }
+    if len(inputs) > 1:
+        def plan(source):
+            return build_jobs_for_source(
+                source, output_dir, fresh, debug, force, md_single_chapter, max_chapter_chars,
+                md_chapter_heading_level, job_max_chars, max_chars, max_phoneme_chars,
+                max_part_minutes, speed, silence_ms, render_settings)
+
+        jobs, skipped, chapter_cache_map = [], [], {}
+        for queued, completed, caches in source_plans(inputs, plan, ordered=True):
+            jobs.extend(queued)
+            skipped.extend(completed)
+            chapter_cache_map.update(caches)
         return jobs, skipped, chapter_cache_map
 
     jobs: list[ChapterJob] = []
@@ -214,7 +195,7 @@ def build_jobs(
             output_name = f"{chapter_numbers[chapter_index]:02d}-{title_component}"
             debug_log(
                 debug,
-                f"job_candidate source={source_path.name} chapter_index={chapter_index} "
+                lambda: f"job_candidate source={source_path.name} chapter_index={chapter_index} "
                 f"subdir={output_subdir} output_name={output_name}",
             )
             effective_max_chars = max_chars
@@ -246,9 +227,10 @@ def build_jobs(
             else:
                 # Keep an existing unsplit checkpoint resumable under its original identity.
                 checkpoint = checkpoint_path_for(output_dir / job.output_subdir / job.output_name)
-                ranges = duration_text_ranges(chapter.text, duration_settings) if duration_settings else None
-                tasks = [job] if checkpoint.exists() else split_chapter_job(
-                    job, chapter, job_max_chars or 0, effective_max_chars, ranges=ranges)
+                tasks = [job]
+                if not checkpoint.exists():
+                    ranges = duration_text_ranges(chapter.text, duration_settings) if duration_settings else None
+                    tasks = split_chapter_job(job, chapter, job_max_chars or 0, effective_max_chars, ranges=ranges)
                 for task in tasks:
                     selected = select_chapter_text(chapter, task.text_start, task.text_end)
                     task_complete = complete if task is job else is_job_complete(
@@ -271,11 +253,6 @@ def build_jobs(
             flush=True,
         )
     return jobs, skipped, chapter_cache_map
-
-
-def is_short_section_title(title: str) -> bool:
-    normalized = title.strip().lower()
-    return any(keyword in normalized for keyword in SHORT_SECTION_KEYWORDS)
 
 
 def choose_worker_max_chars(worker: WorkerConfig, job: ChapterJob, args: argparse.Namespace) -> int:
@@ -326,7 +303,7 @@ def build_worker_command(
         "--output-name",
         job.output_name,
         "--output-dir",
-        str(Path(args.output_dir).resolve()),
+        getattr(args, "_output_path", None) or str(Path(args.output_dir).resolve()),
         "--voice",
         args.voice,
         "--speed",
@@ -336,7 +313,7 @@ def build_worker_command(
         "--max-part-minutes",
         str(job.output_part_minutes if job.output_part_minutes is not None else args.max_part_minutes),
         "--model-dir",
-        str(Path(args.model_dir).resolve()),
+        getattr(args, "_model_path", None) or str(Path(args.model_dir).resolve()),
         "--silence-ms",
         str(args.silence_ms),
         "--trim-mode",
@@ -371,7 +348,7 @@ def build_worker_command(
 
 
 def select_next_job(
-    pending_jobs: list[ChapterJob],
+    pending_jobs: list[ChapterJob] | PendingJobs,
     worker: WorkerConfig,
     statuses: dict[str, WorkerStatus],
     cpu_max_chars: int,
@@ -380,56 +357,11 @@ def select_next_job(
     if not pending_jobs:
         return None
 
-    def job_key(job: ChapterJob) -> tuple[int, int, int]:
-        return (job.estimated_chunks, job.estimated_chars, job.chapter_index)
-
-    if worker.provider == "CPUExecutionProvider":
-        preferred_cpu = [
-            (index, job)
-            for index, job in enumerate(pending_jobs)
-            if job.preferred_provider == "CPUExecutionProvider"
-        ]
-        if preferred_cpu:
-            return min(preferred_cpu, key=lambda item: job_key(item[1]))[0]
-
-        allowed_chunks = cpu_allowed_chunk_budget(statuses, worker.name)
-        eligible = [
-            (index, job)
-            for index, job in enumerate(pending_jobs)
-            if job.preferred_provider in (None, "CPUExecutionProvider")
-            and (is_short_section_title(job.chapter_title) or (job.segment_count > 1 and (job.output_part_minutes is not None or job.estimated_chars <= cpu_max_chars))
-                 or (job.estimated_chars <= cpu_max_chars and job.estimated_chunks <= allowed_chunks))
-        ]
-        if eligible:
-            return min(eligible, key=lambda item: job_key(item[1]))[0]
-
-        gpu_active = any(
-            name.startswith("gpu-") and status.active
-            for name, status in statuses.items()
-        )
-        if gpu_active:
-            return None
-        relaxed_eligible = [
-            index
-            for index, job in enumerate(pending_jobs)
-            if job.preferred_provider in (None, "CPUExecutionProvider")
-            and job.estimated_chunks <= allowed_chunks
-            and job.estimated_chars <= cpu_max_chars
-        ]
-        if relaxed_eligible:
-            return min(relaxed_eligible, key=lambda index: job_key(pending_jobs[index]))
-        return min(range(len(pending_jobs)), key=lambda index: job_key(pending_jobs[index]))
-
-    gpu_eligible = [
-        index
-        for index, job in enumerate(pending_jobs)
-        if job.preferred_provider in (None, worker.provider)
-    ]
-    if not gpu_eligible:
-        return None
-    if gpu_short_first:
-        return min(gpu_eligible, key=lambda index: job_key(pending_jobs[index]))
-    return max(gpu_eligible, key=lambda index: job_key(pending_jobs[index]))
+    gpu_active = any(name.startswith("gpu-") and status.active for name, status in statuses.items())
+    budget = cpu_allowed_chunk_budget(statuses, worker.name) if worker.provider == "CPUExecutionProvider" else 0
+    if isinstance(pending_jobs, PendingJobs):
+        return pending_jobs.select(worker.provider, budget, gpu_active)
+    return select_list(pending_jobs, worker.provider, budget, gpu_active, cpu_max_chars, gpu_short_first)
 
 
 def re_slug(value: str) -> str:

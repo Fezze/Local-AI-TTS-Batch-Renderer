@@ -1,4 +1,6 @@
 """Deterministic pre-render estimates; actual audio remains duration-limited."""
+from array import array
+from heapq import merge
 from bisect import bisect_left, bisect_right
 import math
 import re
@@ -34,22 +36,34 @@ def duration_text_ranges(text: str, settings: dict) -> list[tuple[int, int]]:
     """
     if not text:
         return [(0, 0)]
-    words = [m.end() for m in re.finditer(r"\w+(?:['’-]\w+)*", text)]
+    words = array("Q", (m.end() for m in re.finditer(r"\w+(?:['’-]\w+)*", text)))
     seconds_per_word = 60 / (settings['words_per_minute'] * settings['speed'])
     pause_per_char = settings['silence_ms'] / (1000 * settings['chunk_chars'])
 
     def elapsed(end: int) -> float:
         return bisect_right(words, end) * seconds_per_word + end * pause_per_char
 
-    paragraphs, sentences = text_boundaries(text)
-    # Blank trailing space belongs to the final range, never to a separate task.
-    last_content = len(text.rstrip())
-    paragraphs = [end for end in paragraphs if end < last_content]
-    boundaries = sorted({end for end in sentences + paragraphs if end < last_content} | {len(text)})
-    times = [elapsed(end) for end in boundaries]
-    paragraph_times = [elapsed(end) for end in paragraphs]
     target = settings['minutes'] * 60
     lower, upper = target * (1 - settings['tolerance']), target * (1 + settings['tolerance'])
+    total = elapsed(len(text))
+    if total <= upper:
+        return [(0, len(text))]
+    paragraphs, sentences = text_boundaries(text)
+    last_content = len(text.rstrip())
+    paragraphs = [end for end in paragraphs if end < last_content]
+    boundaries, times, paragraph_times = [], [], []
+    for end in merge(sentences, paragraphs):
+        if end >= last_content:
+            break
+        if boundaries and end == boundaries[-1]:
+            continue
+        boundaries.append(end)
+        times.append(elapsed(end))
+        index = len(paragraph_times)
+        if index < len(paragraphs) and paragraphs[index] == end:
+            paragraph_times.append(times[-1])
+    boundaries.append(len(text))
+    times.append(total)
     ranges = []
     start = 0
     while start < len(text):

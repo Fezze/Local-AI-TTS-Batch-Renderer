@@ -7,6 +7,8 @@ import json
 import os
 import tempfile
 import threading
+from functools import lru_cache
+from .worker_session import session_timer
 import time
 from pathlib import Path
 
@@ -32,13 +34,18 @@ from .defaults import (
 )
 from .model_bootstrap import ensure_file as _ensure_file
 from .model_bootstrap import ensure_model_files as _ensure_model_files
-from .providers import resolve_provider
+from .providers import runtime_providers, resolve_provider
 
 _ORT = None
 _KOKORO_CLASS = None
 
 
 def parse_args() -> argparse.Namespace:
+    return argument_parser().parse_args()
+
+
+@lru_cache(maxsize=1)
+def argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Convert English Markdown files to speech with Kokoro ONNX.")
     parser.add_argument("--input", nargs="+", help="Markdown file(s) to process.")
     parser.add_argument("--output-dir", "--out", dest="output_dir", default=DEFAULT_OUTPUT_DIR, help="Directory for generated audio and manifests.")
@@ -84,7 +91,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--temp-dir", help="Optional temp directory used by runtime dependencies such as phonemizer.")
     parser.add_argument("--warmup-text", default=DEFAULT_WARMUP_TEXT, help="Optional short warmup text. Empty disables warmup.")
     parser.add_argument("--max-parts-per-run", type=int, default=0, help="Optional limit of closed parts per process run. 0 disables splitting.")
-    return parser.parse_args()
+    return parser
 
 
 def is_debug_enabled() -> bool:
@@ -191,25 +198,27 @@ def report_chunk_completed(
         )
 
 
-def start_progress_heartbeat(progress_state: dict, interval_seconds: float) -> tuple[threading.Event, threading.Thread | None]:
-    stop_event = threading.Event()
+def start_progress_heartbeat(progress_state: dict, interval_seconds: float):
     if interval_seconds <= 0:
-        return stop_event, None
+        return threading.Event(), None
 
-    def emit() -> None:
+    def send():
+        print(json.dumps({
+            "heartbeat": True,
+            "chapter_index": progress_state.get("chapter_index"),
+            "chapter_title": progress_state.get("chapter_title"),
+            "completed_chunks": progress_state.get("completed_chunks", 0),
+            "total_chunks": progress_state.get("total_chunks", 0),
+        }), flush=True)
+
+    timer = session_timer()
+    if timer is not None:
+        return timer.schedule(interval_seconds, send), None
+    stop_event = threading.Event()
+
+    def emit():
         while not stop_event.wait(interval_seconds):
-            print(
-                json.dumps(
-                    {
-                        "heartbeat": True,
-                        "chapter_index": progress_state.get("chapter_index"),
-                        "chapter_title": progress_state.get("chapter_title"),
-                        "completed_chunks": progress_state.get("completed_chunks", 0),
-                        "total_chunks": progress_state.get("total_chunks", 0),
-                    }
-                ),
-                flush=True,
-            )
+            send()
 
     thread = threading.Thread(target=emit, name="tts-heartbeat", daemon=True)
     thread.start()
@@ -221,7 +230,8 @@ def ensure_file(path: Path, url: str) -> None:
 
 
 def ensure_model_files(model_dir: Path) -> tuple[Path, Path]:
-    return _ensure_model_files(model_dir, file_ensurer=ensure_file)
+    return _ensure_model_files(model_dir, file_ensurer=ensure_file,
+                               parent_verification=os.environ.get("_LOCAL_TTS_VERIFIED_ASSETS"))
 
 
 def get_onnxruntime():
@@ -252,7 +262,7 @@ def get_kokoro_class():
 
 def configure_onnx_provider(provider_priority: list[str] | None = None) -> str:
     ort = get_onnxruntime()
-    available = ort.get_available_providers()
+    available = list(runtime_providers(ort.get_available_providers))
     requested = os.environ.get("ONNX_PROVIDER")
     requested_list = [requested] if requested else []
     resolution = resolve_provider(available=available, requested=requested_list, fallback=provider_priority)

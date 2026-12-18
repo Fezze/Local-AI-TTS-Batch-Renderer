@@ -31,7 +31,7 @@ from .document_helpers import (
     sanitize_filename_component,
     slugify,
 )
-from .providers import parse_provider_priority
+from .providers import runtime_providers, parse_provider_priority
 from .sources import MarkdownIngestOptions, SourceDocument, SourceLoadOptions, load_source
 
 
@@ -105,7 +105,7 @@ def initialize_session(args, output_dir):
     provider_priority = parse_provider_priority(args.providers)
     provider = configure_onnx_provider(provider_priority=provider_priority)
     ort = get_onnxruntime()
-    print(json.dumps({"onnx_provider_preference": provider, "available_providers": ort.get_available_providers(), "runtime_temp_dir": str(runtime_temp_dir)}), flush=True)
+    print(json.dumps({"onnx_provider_preference": provider, "available_providers": list(runtime_providers(ort.get_available_providers)), "runtime_temp_dir": str(runtime_temp_dir)}), flush=True)
     KokoroClass = get_kokoro_class()
     print("[run:bootstrap] creating kokoro session...", flush=True)
     kokoro = KokoroClass(str(model_path), str(voices_path))

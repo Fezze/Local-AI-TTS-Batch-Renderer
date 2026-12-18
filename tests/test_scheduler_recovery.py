@@ -87,6 +87,7 @@ def test_log_write_failure_reaps_subprocess_before_retry(context, monkeypatch):
         scheduler_runtime.run_worker(**context)
         assert len(prior_codes) == 1 and prior_codes[0] is not None
         assert all(p.poll() is not None for p in processes)
+        assert all(p.stdout.closed for p in processes)
         assert 'cpu-1' not in _ACTIVE_PROCESSES
         assert context['counters']['done'] == 1
     finally:

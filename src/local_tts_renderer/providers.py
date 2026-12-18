@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 from typing import Iterable
 
@@ -21,13 +22,18 @@ class ProviderResolution:
     requested: list[str]
 
 
+@lru_cache(maxsize=1)
+def runtime_providers(probe) -> tuple[str, ...]:
+    return tuple(probe())
+
+
 def probe_available_providers() -> list[str]:
     try:
         import onnxruntime as ort  # type: ignore
     except Exception:
         return ["CPUExecutionProvider"]
 
-    providers = list(ort.get_available_providers())
+    providers = list(runtime_providers(ort.get_available_providers))
     if "CPUExecutionProvider" not in providers:
         providers.append("CPUExecutionProvider")
     return providers

@@ -62,11 +62,12 @@ function Get-CimInstance {
     [pscustomobject]@{ExecutablePath=$executable; CommandLine='python -m local_tts_renderer.cli'; ProcessId=12; CreationDate=$created}
     [pscustomobject]@{ExecutablePath=$executable; CommandLine='python data.py'; ProcessId=13; CreationDate=$created}
     [pscustomobject]@{ExecutablePath=$executable; CommandLine='python C:\sibling\run_tts_batch.py'; ProcessId=15; CreationDate=$created}
+    [pscustomobject]@{ExecutablePath=$executable; CommandLine='python .\scripts\launch.py batch check'; ProcessId=16; CreationDate=$created}
     [pscustomobject]@{ExecutablePath=($executable+'2'); CommandLine='python run_tts_batch.py'; ProcessId=14; CreationDate=$created}
 }
 function Get-Process {
     param($Id)
-    if ($Id -in 12,13,14,15,125) {
+    if ($Id -in 12,13,14,15,16,125) {
         $mock = [pscustomobject]@{Path=$executable; Id=$Id; StartTime=$created}
         $mock | Add-Member ScriptMethod WaitForExit {}
         $mock
@@ -80,7 +81,7 @@ function Stop-Process { param($InputObject) Write-Host "Stopped $($InputObject.I
                                 'XDG_CACHE_HOME': str(tmp_path / 'cache'), 'XDG_CONFIG_HOME': str(tmp_path / 'config'),
                                 'HOME': str(tmp_path), 'POWERSHELL_TELEMETRY_OPTOUT': '1'})
     assert result.returncode == 0, result.stderr
-    assert [line for line in result.stdout.splitlines() if 'Stopped' in line] == ['Stopped 12']
+    assert [line for line in result.stdout.splitlines() if 'Stopped' in line] == ['Stopped 12', 'Stopped 16']
     assert sorted(p.name for p in sessions.iterdir()) == ['pid-124', 'pid-125']
 
 

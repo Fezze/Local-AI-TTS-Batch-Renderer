@@ -27,16 +27,54 @@ def is_debug_enabled(flag: bool = False) -> bool:
     return flag or env_enabled
 
 
-def debug_log(enabled: bool, message: str) -> None:
+def debug_log(enabled: bool, message) -> None:
     if not is_debug_enabled(enabled):
         return
+    if callable(message):
+        message = message()
     print(f"[batch:debug {timestamp()}] {message}", flush=True)
 
 
-def append_runner_log(log_path: Path, payload: dict) -> None:
+class RunnerLog:
+    """One synchronized JSONL stream per batch. Preserve immediate event visibility."""
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.stream = self.path.open("a", encoding="utf-8", buffering=1)
+        return self
+
+    def __exit__(self, *_):
+        self.stream.close()
+
+
+def append_runner_log(log_path: Path | RunnerLog, payload: dict) -> None:
+    if isinstance(log_path, RunnerLog):
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with log_path.lock:
+            log_path.stream.write(line)
+        return
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+class OutputQueue(queue.Queue):
+    """Bound buffered lines. Drain pipes if a monitor has exited on error or timeout."""
+    def __init__(self):
+        super().__init__(maxsize=256)
+        self.abandoned = threading.Event()
+
+    def put(self, item, block=True, timeout=None):
+        if not block or timeout is not None:
+            return super().put(item, block, timeout)
+        while not self.abandoned.is_set():
+            try:
+                return super().put(item, timeout=0.1)
+            except queue.Full:
+                pass
 
 
 def start_stdout_reader(stream, output_queue: "queue.Queue[str | None]") -> threading.Thread:
@@ -54,7 +92,7 @@ def start_stdout_reader(stream, output_queue: "queue.Queue[str | None]") -> thre
 
 def parse_heartbeat_line(line: str) -> dict | None:
     stripped = line.strip()
-    if not stripped.startswith("{"):
+    if not stripped.startswith("{") or '"heartbeat"' not in stripped:
         return None
     try:
         payload = json.loads(stripped)
@@ -75,7 +113,10 @@ def parse_worker_done_line(line: str) -> dict | None:
 
 
 def update_worker_phase(current_phase: str, line: str) -> str:
-    text = line.strip().lower()
+    return phase_from_text(current_phase, line.strip().lower())
+
+
+def phase_from_text(current_phase: str, text: str) -> str:
     if "[run:bootstrap] loading onnxruntime..." in text:
         return "bootstrap_onnxruntime"
     if "[run:bootstrap] loading kokoro_onnx..." in text:
@@ -141,7 +182,7 @@ def print_batch_summary(
 
 
 def print_worker_progress(worker_name: str, chapter_title: str, line: str) -> None:
-    match = PROGRESS_RE.match(line.strip())
+    match = PROGRESS_RE.match(line.strip()) if isinstance(line, str) else line
     if not match:
         return
     current, total, percent, eta = match.groups()

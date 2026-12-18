@@ -1,5 +1,6 @@
 """Real six-task benchmark; run with PYTHONPATH=src and the project interpreter."""
 import argparse
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -18,7 +19,45 @@ from local_tts_renderer.scheduler_process import (
 )
 
 
-def memory_sample():
+@contextmanager
+def gpu_memory_reader():
+    import pynvml as nvml
+
+    nvml.nvmlInit()
+    try:
+        devices = [nvml.nvmlDeviceGetHandleByIndex(i) for i in range(nvml.nvmlDeviceGetCount())]
+
+        def read(pids):
+            return sum(p.usedGpuMemory for gpu in devices
+                       for p in nvml.nvmlDeviceGetComputeRunningProcesses(gpu)
+                       if p.pid in pids and isinstance(p.usedGpuMemory, int)
+                       and 0 <= p.usedGpuMemory < (1 << 63))
+
+        yield read
+    finally:
+        nvml.nvmlShutdown()
+
+
+class Completion:
+    """Timestamp worker exits independently of monitoring frequency."""
+    def __init__(self, count):
+        self.remaining = count
+        self.lock = threading.Lock()
+        self.finished = threading.Event()
+        self.ended_at = None
+
+    def run(self, *args):
+        try:
+            run_worker(*args)
+        finally:
+            with self.lock:
+                self.remaining -= 1
+                if not self.remaining:
+                    self.ended_at = time.monotonic()
+                    self.finished.set()
+
+
+def memory_sample(read_gpu):
     with _ACTIVE_PROCESSES_LOCK:
         processes = list(_ACTIVE_PROCESSES.values())
     ram = 0
@@ -28,11 +67,7 @@ def memory_sample():
             ram += int(next(line.split()[1] for line in status.splitlines() if line.startswith('VmRSS:'))) * 1024
         except (OSError, StopIteration):
             pass
-    query = subprocess.run(['nvidia-smi', '--query-compute-apps=pid,used_memory', '--format=csv,noheader,nounits'],
-                           capture_output=True, text=True, timeout=5, check=True)
-    pids = {str(p.pid) for p in processes}
-    vram = sum(int(parts[1].strip()) * 1024**2 for line in query.stdout.splitlines()
-               if len(parts := line.split(',')) == 2 and parts[0].strip() in pids and parts[1].strip().isdigit())
+    vram = read_gpu({p.pid for p in processes})
     return ram, vram
 
 
@@ -56,19 +91,23 @@ def run(source, root, mode, task_repeats=1):
     counters = dict(active=0, done=0, failed=0, completed_chunks=0)
     condition, bootstrap = threading.Condition(), threading.Lock()
     args._scheduler_stop = threading.Event()
-    started = time.monotonic()
-    threads = [threading.Thread(target=run_worker, args=(w, pending[i], args, root/'runner.jsonl',
+    completion = Completion(len(workers))
+    threads = [threading.Thread(target=completion.run, args=(w, pending[i], args, root/'runner.jsonl',
                Path(sys.executable), Path('unused'), len(jobs), sum(j.estimated_chunks for j in jobs), statuses,
                counters, condition, time.time(), {w.name: root/'temp'/w.name}, caches, bootstrap))
                for i, w in enumerate(workers)]
     try:
-        for thread in threads:
-            thread.start()
-        peak_ram = peak_vram = 0
-        while any(t.is_alive() for t in threads):
-            ram, vram = memory_sample()
-            peak_ram, peak_vram = max(peak_ram, ram), max(peak_vram, vram)
-            time.sleep(1)
+        with gpu_memory_reader() as read_gpu:
+            started = time.monotonic()
+            for thread in threads:
+                thread.start()
+            peak_ram = peak_vram = 0
+            while not completion.finished.is_set():
+                ram, vram = memory_sample(read_gpu)
+                peak_ram, peak_vram = max(peak_ram, ram), max(peak_vram, vram)
+                completion.finished.wait(1)
+            for thread in threads:
+                thread.join()
     except BaseException:
         with condition:
             args._scheduler_stop.set()
@@ -80,7 +119,7 @@ def run(source, root, mode, task_repeats=1):
             if thread.ident is not None:
                 thread.join(timeout=15)
         raise
-    elapsed = time.monotonic() - started
+    elapsed = completion.ended_at - started
     if counters['done'] != len(jobs) or counters['failed'] or any(pending):
         raise RuntimeError(f'Benchmark failed: {counters}')
     texts, durations = [], []

@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 
 from .render_guard import validate_settings
+from .scheduler_pipeline import source_plans
+from .scheduler_queue import PendingJobs
 from .scheduler_args import expand_inputs, parse_args
 from .input_paths import validate_source_outputs
 from .providers import build_worker_provider_list, parse_provider_priority, probe_available_providers
@@ -14,7 +16,7 @@ from .scheduler_jobs import (
     build_jobs,
     prepare_worker_temp_dirs,
 )
-from .scheduler_logging import append_runner_log, debug_log, timestamp
+from .scheduler_logging import RunnerLog, append_runner_log, debug_log, timestamp
 from .scheduler_process import (
     start_console_controls,
     terminate_all_active_processes,
@@ -56,9 +58,10 @@ def main() -> int:
         f"console_controls={'off' if args.no_console_controls else 'on'}",
         flush=True,
     )
-    try:
-        chapter_jobs, skipped_jobs, chapter_cache_map = build_jobs(
-            inputs,
+
+    def plan(source):
+        return build_jobs(
+            [source],
             output_dir,
             args.fresh,
             force=args.force,
@@ -73,7 +76,17 @@ def main() -> int:
                                  keep_chunks=args.keep_chunks, max_phoneme_chars=getattr(args, "max_phoneme_chars", 0)),
             max_phoneme_chars=getattr(args, "max_phoneme_chars", 0),
         )
-    except ValueError as exc:
+
+    plans = source_plans(inputs, plan)
+    chapter_jobs, skipped_jobs, chapter_cache_map = [], [], {}
+    try:
+        for queued, completed, caches in plans:
+            chapter_jobs.extend(queued)
+            skipped_jobs.extend(completed)
+            chapter_cache_map.update(caches)
+            if queued:
+                break
+    except (ValueError, OSError) as exc:
         print(str(exc))
         return 2
     if not chapter_jobs:
@@ -85,9 +98,16 @@ def main() -> int:
     print(f"[batch:plan] chapter_jobs={len(chapter_jobs)} skipped_completed={len(skipped_jobs)}", flush=True)
 
     runtime = prepare_scheduler_runtime(args, inputs, output_dir)
+    try:
+        with RunnerLog(runtime.runner_log) as runner_log:
+            return _execute(args, inputs, runtime, runner_log, plans, chapter_jobs, skipped_jobs, chapter_cache_map)
+    finally:
+        plans.close()
+        shutil.rmtree(runtime.run_tmp_root, ignore_errors=True)
+
+
+def _execute(args, inputs, runtime, runner_log, plans, chapter_jobs, skipped_jobs, chapter_cache_map):
     workers = runtime.workers
-    runner_log = runtime.runner_log
-    run_tmp_root = runtime.run_tmp_root
     worker_temp_dirs = runtime.worker_temp_dirs
     log_scheduler_runtime(args, runtime)
 
@@ -96,6 +116,7 @@ def main() -> int:
         {
             "ts": timestamp(),
             "event": "batch_start",
+            "planning": len(inputs) > 1,
             "inputs": [str(path) for path in inputs],
             "chapter_jobs": len(chapter_jobs),
             "skipped_completed_jobs": len(skipped_jobs),
@@ -119,9 +140,11 @@ def main() -> int:
         enabled=not args.no_console_controls,
     )
     args._scheduler_stop = threading.Event()
-    pending_jobs = list(chapter_jobs)
+    pending_jobs = PendingJobs(chapter_jobs, args.cpu_max_chars, args.gpu_short_first)
+    pending_jobs.planning = len(inputs) > 1
+    planning_error = None
     gpu_bootstrap_lock = threading.Lock()
-    debug_log(args.debug, f"pending_jobs_initialized={len(pending_jobs)} total_chunks={total_chunks}")
+    debug_log(args.debug, lambda: f"pending_jobs_initialized={len(pending_jobs)} total_chunks={total_chunks}")
     batch_started_at = time.time()
     threads = [
         threading.Thread(
@@ -134,6 +157,29 @@ def main() -> int:
     try:
         for thread in threads:
             thread.start()
+        try:
+            for queued, completed, caches in plans:
+                skipped_jobs.extend(completed)
+                chapter_jobs.extend(queued)
+                total_chunks += sum(job.estimated_chunks for job in queued)
+                with scheduler_condition:
+                    chapter_cache_map.update(caches)
+                    counters.update(total_jobs=len(chapter_jobs), total_chunks=total_chunks)
+                for start in range(0, len(queued), 64):
+                    with scheduler_condition:
+                        for job in queued[start:start + 64]:
+                            pending_jobs.append(job)
+                        scheduler_condition.notify(min(64, len(queued) - start))
+        except KeyboardInterrupt:
+            args._scheduler_stop.set()
+            raise
+        except Exception as exc:
+            planning_error = exc
+            print(f"[batch:scan] failed: {exc}", flush=True)
+        finally:
+            with scheduler_condition:
+                pending_jobs.planning = False
+                scheduler_condition.notify_all()
         for thread in threads:
             thread.join()
     except KeyboardInterrupt:
@@ -166,12 +212,11 @@ def main() -> int:
         controls_stop.set()
         if controls_thread is not None:
             controls_thread.join(timeout=1.0)
-        shutil.rmtree(run_tmp_root, ignore_errors=True)
 
     done_jobs = counters["done"]
     failed_jobs = counters["failed"]
     pending_count = max(len(pending_jobs), len(chapter_jobs) - done_jobs - failed_jobs, 0)
-    exit_code = 1 if failed_jobs > 0 or pending_count > 0 else 0
+    exit_code = 2 if planning_error else int(bool(failed_jobs or pending_count))
     print(
         f"[batch] finished | done {done_jobs}/{len(chapter_jobs)} | "
         f"failed {failed_jobs} | pending {pending_count}",
@@ -183,6 +228,7 @@ def main() -> int:
         {
             "ts": timestamp(),
             "event": "batch_finish",
+            **({"planning_error": str(planning_error)} if planning_error else {}),
             "inputs": len(inputs),
             "chapter_jobs": len(chapter_jobs),
             "done": done_jobs,

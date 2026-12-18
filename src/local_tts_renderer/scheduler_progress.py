@@ -12,8 +12,9 @@ class ProgressWatchdog:
     completed: int = 0
 
     def observe(self, line: str, now: float) -> None:
-        heartbeat = parse_heartbeat_line(line)
-        match = PROGRESS_RE.match(line.strip())
+        self.record(line, now, parse_heartbeat_line(line), PROGRESS_RE.match(line.strip()))
+
+    def record(self, line, now, heartbeat, match):
         if line.startswith('[run:render] start') or heartbeat is not None or match:
             if self.last_progress_at is None:
                 self.last_progress_at = now

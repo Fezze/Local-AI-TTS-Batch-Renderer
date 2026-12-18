@@ -1,6 +1,6 @@
 """A persistent process exposes one finite output stream per render task."""
 import json
-import queue
+from .scheduler_logging import OutputQueue
 import subprocess
 import threading
 
@@ -15,7 +15,7 @@ class TaskProcess:
         self.attempt = job.attempt
         self.returncode = None
         self.ready = False
-        self.lines = queue.Queue()
+        self.lines = OutputQueue()
         self.stdout = self
         self.finished = threading.Event()
 
@@ -88,11 +88,11 @@ class PersistentClient:
                 kind = event['event']
                 if kind == 'ready':
                     task.ready = True
-                    task.lines.put('[run:worker-ready] ' + json.dumps(event) + '\n')
+                    task.lines.put('[run:worker-ready] ' + line)
                 elif kind == 'progress':
                     task.lines.put(event['line'] + '\n')
                 elif kind in ('result', 'error'):
-                    task.lines.put(json.dumps(event) + '\n')
+                    task.lines.put(line)
                     task.finish(int(event['returncode']))
                 else:
                     raise ValueError('Unknown worker event')
@@ -117,6 +117,8 @@ class PersistentClient:
         process = self.process
         if process is None:
             return
+        if self.task:
+            self.task.lines.abandoned.set()
         if process.poll() is None:
             try:
                 process.stdin.write('{"command":"shutdown"}\n')

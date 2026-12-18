@@ -19,7 +19,7 @@ def project(tmp_path):
     subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(root / '.venv')], check=True)
     stub = '''import json, os, pathlib, sys
 with pathlib.Path('calls.jsonl').open('a') as f:
-    f.write(json.dumps([pathlib.Path(sys.argv[0]).name, sys.argv[1:], str(pathlib.Path.cwd())]) + '\\n')
+    f.write(json.dumps([pathlib.Path(sys.argv[0]).name, sys.argv[1:], str(pathlib.Path.cwd()), os.getpid()]) + '\\n')
 sys.exit(int(os.environ.get('STUB_EXIT', '0')) if pathlib.Path(sys.argv[0]).name == os.environ.get('FAIL_SCRIPT') else 0)
 '''
     for name in ['scripts/bootstrap_models.py', 'scripts/doctor.py', 'md_to_audio.py', 'run_tts_batch.py']:
@@ -41,6 +41,7 @@ def test_start_from_external_directory(project, tmp_path, batch, help_only):
     calls = [json.loads(line) for line in (project / 'calls.jsonl').read_text().splitlines()]
     entry = 'run_tts_batch.py' if batch else 'md_to_audio.py'
     assert [call[0] for call in calls] == ([entry] if help_only else ['bootstrap_models.py', 'doctor.py', entry])
+    assert len({call[3] for call in calls}) == 1
     assert all(call[1] == arguments and Path(call[2]) == project for call in calls)
 
 

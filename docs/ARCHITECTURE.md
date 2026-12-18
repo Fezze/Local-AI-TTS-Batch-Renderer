@@ -64,8 +64,8 @@ should import from the owning module rather than a compatibility facade.
 - Rendering changes require a regression test or behavior snapshot.
 - Production code files must remain at or below 500 lines.
 - New input formats are registered ingesters returning `SourceDocument`.
-- Chapter caches contain chapter payloads only; source metadata and navigation
-  still come from the source registry.
+- Worker snapshots contain the normalized chapters, metadata and navigation
+  supplied by the source registry. The worker checks snapshot identity before use.
 - Source scan caches contain normalized documents and are invalidated when the
   source file or ingestion options change. Identity includes a SHA-256 content
   digest, so preserving size and modification time cannot conceal edits. The cache
@@ -171,7 +171,7 @@ should import from the owning module rather than a compatibility facade.
 - Content-addressed document snapshots include source path, metadata, chapters and
   navigation. Their digest is verified on load. Workers retain only the last loaded
   document, and never reparse a source for another segment from that snapshot.
-  Chapter cache and manifest/checkpoint formats remain unchanged.
+  The scheduler supplies the same snapshot to both worker modes.
 - Each task has a finite transport stream and a fresh progress watchdog. Idle
   persistent processes stay registered for shutdown. GPU bootstrap serialization
   ends at `ready`; bootstrap silence and active-task deadlines remain separate.
@@ -190,3 +190,26 @@ Active architectural work is tracked in [../BACKLOG.md](../BACKLOG.md), especial
 items `B-201`, `B-301`, and `B-302`.
 
 EPUB navigation reference: [W3C EPUB 3.3](https://www.w3.org/TR/epub-33/).
+
+## Incremental batch dispatch
+
+The scheduler checks output identities for all inputs before starting work. Small
+source lists are read serially. Larger ones use a bounded thread pool sized for
+CPU and memory availability. The public planning API retains input order. Batch
+execution can consume a completed source while others are still being scanned.
+The initial totals are provisional. A late planning error returns a nonzero exit
+code and reports the error after already admitted jobs have drained.
+
+Stable heap tickets preserve priority and tie order. Dedicated indexes cover
+preferred CPU work, immediately eligible jobs, budget-limited jobs, GPU routes
+and the idle fallback. A ticket can only be claimed once. The dispatcher avoids
+holding the condition during process creation, diagnostics or disk cleanup.
+
+The startup scripts run bootstrap, optional diagnostics and the entry point in
+one interpreter. SHA-256 validation is reused within a launch for matching file
+identities. The batch parent shares the verified identities with its workers.
+Changes invalidate the match and downloads still require the exclusive lock.
+Persistent workers reuse their parser, heartbeat timer and output reader.
+A bounded queue applies backpressure. Abandoning a monitor releases blocked
+producers so the process can drain and exit. Job logs flush on errors, at
+periodic intervals and at task completion.

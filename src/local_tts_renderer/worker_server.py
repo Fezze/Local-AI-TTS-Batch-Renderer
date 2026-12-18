@@ -12,6 +12,7 @@ from . import cli_entry
 from .cli_render_flow import check_termination, request_termination
 from .scheduler_logging import PROGRESS_RE
 from .worker_snapshot import SnapshotReader
+from .worker_session import WorkerArguments, worker_timer
 from .worker_metrics import current_rss_bytes
 
 
@@ -35,7 +36,9 @@ class EventOutput:
         sys.stderr.flush()
 
 
+@worker_timer()
 def serve(commands, output):
+    arguments = WorkerArguments()
     runtime = None
     snapshots = SnapshotReader()
     active = False
@@ -68,7 +71,7 @@ def serve(commands, output):
                 active = True
                 sys.argv = ['worker', *command['argv']]
                 with redirect_stdout(EventOutput(emit)):
-                    args = cli_entry.parse_args()
+                    args = arguments.parse(command["argv"], cli_entry.parse_args)
                     args._persistent_worker = True
                     if runtime is None:
                         runtime = cli_entry.initialize_session(args, Path(args.output_dir).resolve())

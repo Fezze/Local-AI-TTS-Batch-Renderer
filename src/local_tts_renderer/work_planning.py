@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import replace
 import re
 
@@ -8,6 +9,8 @@ from .scheduler_types import ChapterJob
 from .sources.model import SourceChapter
 
 DEFAULT_JOB_MAX_CHARS = None
+_LAST_WORD = re.compile(r"(\w+)\Z")
+_CONTENT = re.compile(r"\S")
 
 
 def text_boundaries(text: str) -> tuple[list[int], list[int]]:
@@ -19,7 +22,7 @@ def text_boundaries(text: str) -> tuple[list[int], list[int]]:
     sentences = []
     for match in re.finditer(r'''[.!?…]["'”’»)]*\s+(?=[A-ZÀ-ÖØ-ÞĄĆĘŁŃÓŚŹŻ0-9“"'‘«])''', text):
         if text[match.start()] == '.':
-            token = re.search(r"(\w+)$", text[max(0, match.start() - 64):match.start()])
+            token = _LAST_WORD.search(text, max(0, match.start() - 64), match.start())
             if token and (len(token[0]) == 1 or token[0].lower() in abbreviations):
                 continue
         sentences.append(match.end())
@@ -31,19 +34,26 @@ def natural_text_ranges(text: str, target: int) -> list[tuple[int, int]]:
     if target <= 0 or len(text) <= target:
         return [(0, len(text))]
     paragraphs, sentences = text_boundaries(text)
-    boundaries = sorted(set([*paragraphs, *sentences, len(text)]))
+    last_content = len(text.rstrip())
     ranges = []
     start = 0
     while start < len(text):
         limit = start + target
-        if limit >= len(text):
-            end = len(text)
-        else:
-            candidates = [end for end in paragraphs if start < end <= limit and text[start:end].strip()]
-            if not candidates:
-                candidates = [end for end in sentences if start < end <= limit and text[start:end].strip()]
-            end = max(candidates) if candidates else next(end for end in boundaries if end > start and text[start:end].strip())
-        if not text[end:].strip():
+        end = len(text)
+        if limit < len(text) and start < last_content:
+            first = _CONTENT.search(text, start).start()
+            for ends in (paragraphs, sentences):
+                index = bisect_right(ends, limit)
+                if index and ends[index - 1] > first:
+                    end = ends[index - 1]
+                    break
+            else:
+                # A long sentence may exceed the requested size.
+                for ends in (paragraphs, sentences):
+                    index = bisect_right(ends, first)
+                    if index < len(ends):
+                        end = min(end, ends[index])
+        if end >= last_content:
             end = len(text)
         ranges.append((start, end))
         start = end

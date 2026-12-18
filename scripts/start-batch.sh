@@ -10,10 +10,11 @@ for argument in "$@"; do
       ;;
   esac
 done
-if [[ "$model_free_command" == "0" ]]; then
-  ./.venv/bin/python ./scripts/bootstrap_models.py "$@"
-  if [[ "${SKIP_DOCTOR:-0}" != "1" ]]; then
-    ./.venv/bin/python ./scripts/doctor.py "$@"
-  fi
+if [[ "$model_free_command" == "1" ]]; then
+  exec ./.venv/bin/python ./run_tts_batch.py "$@"
 fi
-./.venv/bin/python ./run_tts_batch.py "$@"
+doctor=check
+if [[ "${SKIP_DOCTOR:-0}" == "1" ]]; then
+  doctor=skip
+fi
+exec ./.venv/bin/python ./scripts/launch.py batch "$doctor" "$@"

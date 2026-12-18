@@ -3,3 +3,4 @@ pytest-cov>=7.0
 setuptools>=64
 wheel
 pip
+nvidia-ml-py>=12

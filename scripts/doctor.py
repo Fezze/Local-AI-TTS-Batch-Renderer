@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import importlib.util
 import os
 import py_compile
 import sys
@@ -13,6 +14,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from local_tts_renderer.providers import runtime_providers
 from local_tts_renderer.model_bootstrap import MODEL_ARTIFACTS, validate_model_file
 
 
@@ -61,7 +63,7 @@ def check_models(model_dir: Path) -> tuple[bool, list[str]]:
 def check_onnx(provider_order: str | None) -> tuple[bool, list[str]]:
     try:
         import onnxruntime as ort
-        available = ort.get_available_providers()
+        available = list(runtime_providers(ort.get_available_providers))
     except Exception as exc:
         return False, [f"onnxruntime_probe=failed error={exc!r}"]
     preferred = [p.strip() for p in (provider_order or "").split(",") if p.strip()]
@@ -99,7 +101,16 @@ def check_py_compile(root: Path) -> tuple[bool, list[str]]:
         if not path.exists():
             continue
         try:
-            py_compile.compile(str(path), doraise=True)
+            cache = Path(importlib.util.cache_from_source(str(path)))
+            try:
+                with cache.open("rb") as compiled:
+                    header = compiled.read(16)
+                if (header[:4] == importlib.util.MAGIC_NUMBER and header[4:8] == (3).to_bytes(4, "little")
+                        and header[8:] == importlib.util.source_hash(path.read_bytes())):
+                    continue
+            except OSError:
+                pass
+            py_compile.compile(str(path), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
         except py_compile.PyCompileError as exc:
             failures.append(f"{path}: {exc.msg}")
     ok = not failures

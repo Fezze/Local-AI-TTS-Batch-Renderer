@@ -16,7 +16,8 @@ $python = Join-Path $projectRootResolved ".venv\Scripts\python.exe"
 $pythonw = Join-Path $projectRootResolved ".venv\Scripts\pythonw.exe"
 $projectPath = [regex]::Escape($projectRootResolved)
 $script = '(?:"?(?:' + $projectPath + '[\\/]|\.([\\/]))?(?:md_to_audio|run_tts_batch)\.py"?)'
-$entry = '(?i)^(?:"[^"]+"|\S+)\s+(?:-u\s+)?(?:-m\s+local_tts_renderer\.(?:cli|worker_server|scheduler)|' + $script + ')(?:\s|$)'
+$launcher = '(?:"?(?:' + $projectPath + '[\\/]|\.[\\/])?scripts[\\/]launch\.py"?\s+(?:single|batch))'
+$entry = '(?i)^(?:"[^"]+"|\S+)\s+(?:-u\s+)?(?:-m\s+local_tts_renderer\.(?:cli|worker_server|scheduler)|' + $script + '|' + $launcher + ')(?:\s|$)'
 $processes = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'"
 foreach ($process in $processes) {
     if (($process.ExecutablePath -ieq $python -or $process.ExecutablePath -ieq $pythonw) -and

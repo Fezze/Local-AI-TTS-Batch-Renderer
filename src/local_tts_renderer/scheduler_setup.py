@@ -45,7 +45,7 @@ def prepare_scheduler_runtime(args, inputs: list[Path], output_dir: Path) -> Sch
         f"[batch:providers] available_probe=runtime priority={provider_priority}",
         flush=True,
     )
-    debug_log(args.debug, f"provider_probe_runtime_available={available_providers}")
+    debug_log(args.debug, lambda: f"provider_probe_runtime_available={available_providers}")
     worker_providers = build_worker_provider_list(
         available=available_providers,
         gpu_workers=args.gpu_workers,
@@ -53,11 +53,16 @@ def prepare_scheduler_runtime(args, inputs: list[Path], output_dir: Path) -> Sch
         provider_priority=provider_priority,
     )
     workers = build_worker_configs(worker_providers)
+    from .model_bootstrap import verified_assets
+    args._output_path = str(output_dir)
+    if hasattr(args, "model_dir"):
+        args._model_path = str(Path(args.model_dir).resolve())
+        args._verified_assets = verified_assets(Path(args._model_path))
     run_tmp_root, worker_temp_dirs = prepare_worker_temp_dirs(workers)
     python_exe = Path(sys.executable)
     script_path = Path(__file__).resolve().with_name("cli.py")
     runner_log = (output_dir / slugify(inputs[0].stem) / "runner.jsonl") if len(inputs) == 1 else (output_dir / "runner.jsonl")
-    debug_log(args.debug, f"python_exe={python_exe} script_path={script_path}")
+    debug_log(args.debug, lambda: f"python_exe={python_exe} script_path={script_path}")
     return SchedulerRuntimeSetup(
         provider_priority=provider_priority,
         available_providers=available_providers,
@@ -74,7 +79,7 @@ def prepare_scheduler_runtime(args, inputs: list[Path], output_dir: Path) -> Sch
 def log_scheduler_runtime(args, runtime: SchedulerRuntimeSetup) -> None:
     print(f"[batch:workers] {', '.join(f'{w.name}:{w.provider}' for w in runtime.workers)}", flush=True)
     print(f"[batch:runtime] runner_log={runtime.runner_log} tmp_root={runtime.run_tmp_root}", flush=True)
-    debug_log(args.debug, f"provider_order_resolved={runtime.worker_providers}")
+    debug_log(args.debug, lambda: f"provider_order_resolved={runtime.worker_providers}")
 
 
 __all__ = [

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
+from functools import lru_cache
 import os
 import tempfile
 import time
@@ -65,6 +67,52 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _identity(path: Path) -> tuple:
+    info = path.stat()
+    return (str(path.resolve()), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@lru_cache(maxsize=8)
+def _verified_digest(identity):
+    path = Path(identity[0])
+    digest = _file_sha256(path)
+    if _identity(path) != identity:
+        raise ModelFileValidationError(f"model artifact changed during verification: {path}")
+    return digest
+
+
+def verified_assets(directory: Path) -> str:
+    """Pass the batch parent's verification to its own workers for unchanged files."""
+    verified = []
+    for artifact in MODEL_ARTIFACTS:
+        path = directory / artifact.filename
+        try:
+            identity = _identity(path)
+            if artifact.sizes and identity[3] not in artifact.sizes:
+                continue
+            digest = _verified_digest(identity)
+            if digest in artifact.sha256:
+                verified.append([identity, digest])
+        except (OSError, ModelFileValidationError):
+            # Worker bootstrap owns missing-file repair and download.
+            continue
+    return json.dumps([os.getpid(), verified])
+
+
+def _parent_verified(path: Path, artifact: ModelArtifact, inherited: str | None) -> bool:
+    if not inherited:
+        return False
+    identity = _identity(path)
+    try:
+        parent, records = json.loads(inherited)
+        if parent == os.getppid() and identity[2]:
+            return any(stamp == list(identity) and isinstance(digest, str) and digest in artifact.sha256
+                       for stamp, digest in records)
+    except (ValueError, TypeError):
+        pass
+    return False
+
+
 def validate_model_file(
     path: Path,
     artifact: ModelArtifact | None = None,
@@ -80,7 +128,7 @@ def validate_model_file(
         expected = ", ".join(str(item) for item in sorted(artifact.sizes))
         raise ModelFileValidationError(f"unexpected size for {path.name}: got {size}, expected one of {expected}")
     if verify_checksum and artifact is not None and artifact.sha256:
-        if _file_sha256(path) not in artifact.sha256:
+        if _verified_digest(_identity(path)) not in artifact.sha256:
             raise ModelFileValidationError(f"checksum mismatch for {path.name}")
 
 
@@ -219,10 +267,18 @@ def ensure_model_files(
     model_dir: Path,
     *,
     file_ensurer: Callable[[Path, str], None] | None = None,
+    parent_verification: str | None = None,
 ) -> tuple[Path, Path]:
     model_dir = Path(model_dir)
     ensure = file_ensurer or ensure_file
     paths = tuple(model_dir / artifact.filename for artifact in MODEL_ARTIFACTS)
+    try:
+        for path, artifact in zip(paths, MODEL_ARTIFACTS, strict=True):
+            inherited = _parent_verified(path, artifact, parent_verification)
+            validate_model_file(path, artifact, verify_checksum=not inherited)
+        return paths[0], paths[1]
+    except (ModelFileValidationError, FileNotFoundError):
+        pass
     with _model_download_lock(model_dir):
         for path, artifact in zip(paths, MODEL_ARTIFACTS, strict=True):
             ensure(path, artifact.url)

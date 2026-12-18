@@ -241,10 +241,9 @@ def test_linux_start_wrappers_bootstrap_before_preflight_and_render(tmp_path) ->
             check=True,
         )
 
+        mode = "batch" if entrypoint == "run_tts_batch.py" else "single"
         assert (project / "calls.log").read_text(encoding="utf-8").splitlines() == [
-            "./scripts/bootstrap_models.py --input book.md --model-dir alt-models",
-            "./scripts/doctor.py --input book.md --model-dir alt-models",
-            f"./{entrypoint} --input book.md --model-dir alt-models",
+            f"./scripts/launch.py {mode} check --input book.md --model-dir alt-models",
         ]
 
 
@@ -297,11 +296,12 @@ def test_linux_batch_start_skips_model_checks_for_help(tmp_path) -> None:
 def test_windows_start_wrappers_bootstrap_before_preflight_and_render() -> None:
     for wrapper, entrypoint in (("start.ps1", "md_to_audio.py"), ("start-batch.ps1", "run_tts_batch.py")):
         script = (Path("scripts") / wrapper).read_text(encoding="utf-8-sig")
-        bootstrap = script.index(".\\scripts\\bootstrap_models.py")
-        doctor = script.index(".\\scripts\\doctor.py")
-        render = script.index(f".\\{entrypoint}")
-        assert bootstrap < doctor < render
-        assert script.index("$LASTEXITCODE", bootstrap) < doctor
+        launcher = Path("scripts/launch.py").read_text(encoding="utf-8")
+        assert launcher.index("scripts/bootstrap_models.py") < launcher.index("scripts/doctor.py") < launcher.index("stages.append(entry)")
+        assert entrypoint in launcher
+        assert f".\\{entrypoint}" in script
+        assert script.index(".\\scripts\\launch.py") < script.index("$LASTEXITCODE")
+        assert "except SystemExit" in launcher and "exc.code" in launcher
         assert "ValueFromRemainingArguments" not in script
         assert "$ForwardArgs = @($args)" in script
         assert "$ModelFreeCommand" in script

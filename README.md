@@ -132,7 +132,7 @@ with fixed assignments (two tasks per worker, two CUDA workers and one CPU worke
 PYTHONPATH=src ./.venv/bin/python scripts/benchmark_workers.py --input book.epub --output /tmp/tts-benchmark --repeats 3
 ```
 
-The benchmark requires CUDA, `nvidia-smi`, and `ffmpeg`; memory sampling uses Linux
+The benchmark requires CUDA, NVML, the Python bindings in requirements-dev.txt and ffmpeg. Memory sampling uses Linux
 `/proc`. Choose a new output directory. It selects six naturally delimited segments
 of about 2000 characters, alternates mode order, validates actual session providers,
 compares manifest text and decodes every MP3. `results.json` contains elapsed time,
@@ -297,6 +297,13 @@ Other useful flags:
 
 Provider priority is selected with `--providers`. If no requested GPU provider is
 available, the scheduler creates CPU workers.
+
+## Planning multiple inputs
+
+The scheduler checks output collisions up front. Rendering can start as soon
+as one source is ready. Job totals may grow during the scan. If another input
+fails to load, the command returns a failure code and retains work already
+accepted by the scheduler. Correct that input and rerun the batch to resume.
 
 ## Output and recovery
 

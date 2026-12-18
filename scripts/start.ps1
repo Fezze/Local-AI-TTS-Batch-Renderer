@@ -12,17 +12,10 @@ foreach ($Argument in $ForwardArgs) {
     break
   }
 }
-if (-not $ModelFreeCommand) {
-  & .\.venv\Scripts\python.exe .\scripts\bootstrap_models.py @ForwardArgs
-  if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
-  }
-  if (-not $SkipDoctor) {
-    & .\.venv\Scripts\python.exe .\scripts\doctor.py @ForwardArgs
-    if ($LASTEXITCODE -ne 0) {
-      exit $LASTEXITCODE
-    }
-  }
+if ($ModelFreeCommand) {
+  & .\.venv\Scripts\python.exe .\md_to_audio.py @ForwardArgs
+} else {
+  $Check = if ($SkipDoctor) { "skip" } else { "check" }
+  & .\.venv\Scripts\python.exe .\scripts\launch.py single $Check @ForwardArgs
 }
-& .\.venv\Scripts\python.exe .\md_to_audio.py @ForwardArgs
 exit $LASTEXITCODE
