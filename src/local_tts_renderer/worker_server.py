@@ -26,7 +26,7 @@ class EventOutput:
         lines = pending.split('\n')
         self.local.pending = lines.pop()
         for line in lines:
-            if line.startswith('[run:render]') or PROGRESS_RE.match(line) or '"heartbeat"' in line:
+            if line.startswith(('[run:render]', '[run:device]', '[run:provider]')) or PROGRESS_RE.match(line) or '"heartbeat"' in line:
                 self.emit('progress', line=line)
             else:
                 print(line, file=sys.stderr, flush=True)

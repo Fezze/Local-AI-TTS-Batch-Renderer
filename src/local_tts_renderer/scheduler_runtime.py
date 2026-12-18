@@ -15,6 +15,7 @@ from .document_helpers import slugify
 from .scheduler_failures import print_final_job_failure
 from .scheduler_progress import ProgressWatchdog
 from .worker_client import persistent_lifecycle
+from .execution_options import CPU, worker_options, worker_environment
 from .scheduler_queue import PendingJobs
 
 from .scheduler_jobs import (
@@ -76,7 +77,7 @@ def _active_slot(worker, statuses, counters, condition):
             if counters["active"] == 0:
                 condition.notify_all()
             elif worker.provider != "CPUExecutionProvider" and not any(
-                    key.startswith("gpu-") and s.active for key, s in statuses.items()):
+                    key.startswith("gpu-") and s.active and not s.cpu_fallback for key, s in statuses.items()):
                 # CPU eligibility changes when the last GPU stops.
                 condition.notify_all()
 
@@ -179,12 +180,21 @@ def _consume_output(output_queue, process, worker, job, args, handle, log_event,
         lowered = line.strip().lower()
         next_phase = phase_from_text(worker_phase, lowered)
         worker_phase = "chapter_load" if persistent_client and process.ready and is_bootstrap_phase(next_phase) else next_phase
-        if bootstrap is not None and (process.ready if persistent_client else worker_phase in {"chapter_load", "render"}):
-            bootstrap.close()
-            bootstrap = None
-            print(f"[batch:bootstrap-lock] worker={worker.name} released phase={worker_phase}", flush=True)
+        if lowered.startswith("[run:bootstrap] creating kokoro"):
+            worker.device_active = True
+        if lowered.startswith("[run:device]"):
+            worker.device_active = lowered.endswith("active")
+            continue
+        if lowered == "[run:provider] cpuexecutionprovider":
+            with scheduler_condition:
+                worker.provider = CPU
+                worker.device_active = False
+                statuses[worker.name].cpu_fallback = True
+                scheduler_condition.notify_all()
+            saw_cuda_error = False
         if (
-            "cudnn_status_execution_failed" in lowered
+            "gpu_provider_failed" in lowered
+            or "cudnn_status_execution_failed" in lowered
             or "bad allocation" in lowered
             or "cuda_call" in lowered
             or ("onnxruntimeerror" in lowered and "cuda" in lowered)
@@ -203,7 +213,7 @@ def _consume_output(output_queue, process, worker, job, args, handle, log_event,
                     progress_total=int(heartbeat_payload.get("total_chunks", 0)),
                     percent=statuses[worker.name].percent,
                     eta_seconds=statuses[worker.name].eta_seconds,
-                    active=True,
+                    active=True, cpu_fallback=worker.provider == CPU,
                     started_at=started_at,
                     idle_since=0.0,
                 )
@@ -213,7 +223,7 @@ def _consume_output(output_queue, process, worker, job, args, handle, log_event,
             with scheduler_condition:
                 statuses[worker.name] = WorkerStatus(
                     chapter_title=job.chapter_title, progress_current=int(current), progress_total=int(total),
-                    percent=float(percent), eta_seconds=float(eta), active=True, started_at=started_at)
+                    cpu_fallback=worker.provider == CPU, percent=float(percent), eta_seconds=float(eta), active=True, started_at=started_at)
             print_worker_progress(worker.name, job.chapter_title, match)
     handle.flush()
     if not timed_out:
@@ -240,7 +250,7 @@ def run_worker(
     batch_started_at: float,
     worker_temp_dirs: dict[str, Path],
     chapter_cache_map: dict[Path, Path],
-    gpu_bootstrap_lock,
+    gpu_bootstrap_lock=None,
     persistent_client=None,
 ) -> None:
     stop_event = getattr(args, "_scheduler_stop", None)
@@ -257,6 +267,7 @@ def run_worker(
                 batch_started_at)
 
     while True:
+        idle_start = time.monotonic()
         with scheduler_condition:
             while True:
                 if stop_event is not None and stop_event.is_set():
@@ -264,6 +275,18 @@ def run_worker(
                 planning = getattr(pending_jobs, "planning", False)
                 if not pending_jobs and not counters["active"] and not planning:
                     return
+                release = getattr(args, "gpu_idle_release_seconds", 0) if worker.provider != CPU else 0
+                if release and persistent_client and persistent_client.alive:
+                    remaining = release - (time.monotonic() - idle_start)
+                    if remaining <= 0:
+                        scheduler_condition.release()
+                        try:
+                            persistent_client.close()
+                        finally:
+                            scheduler_condition.acquire()
+                        continue
+                else:
+                    remaining = None
                 if is_scheduler_paused():
                     scheduler_condition.wait(timeout=0.5)
                     continue
@@ -282,7 +305,7 @@ def run_worker(
                     statuses[worker.name].idle_since = time.time()
                 if counters["active"] == 0 and not planning:
                     return
-                timeout = None
+                timeout = remaining
                 if worker.provider == "CPUExecutionProvider":
                     timeout = cpu_idle_wait_seconds(pending_jobs, statuses[worker.name].idle_since, args.cpu_max_chars)
                 scheduler_condition.wait(timeout=timeout)
@@ -309,7 +332,6 @@ def run_worker(
                     print(f"[batch:log-error] event={event} error={exc!r}", flush=True)
 
             process = None
-            bootstrap = ExitStack()
             readers = ExitStack()
             cleanup_failed = False
             saw_cuda_error = timed_out = False
@@ -329,31 +351,20 @@ def run_worker(
                     cache_path=cache_path,
                 )
 
+                command.extend(worker_options(args, worker))
+                worker.device_active = False
                 if persistent_client is None or not persistent_client.alive:
-                    env = os.environ.copy()
-                    env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
-                    if hasattr(args, "_verified_assets"):
-                        env["_LOCAL_TTS_VERIFIED_ASSETS"] = args._verified_assets
-                    env["ONNX_PROVIDER"] = worker.provider
-                    env["PYTHONUTF8"] = "1"
-                    env["PYTHONUNBUFFERED"] = "1"
-                    if getattr(args, "worker_progress_timeout_seconds", 0) > 0:
-                        env["LOCAL_TTS_REPORT_EACH_CHUNK"] = "1"
+                    with ExitStack() as admission:
+                        if gpu_bootstrap_lock is not None and worker.provider != CPU and args.serialize_gpu_bootstrap:
+                            gpu_bootstrap_lock.acquire()
+                            admission.callback(gpu_bootstrap_lock.release)
+                        if stop_event is not None and stop_event.is_set():
+                            with scheduler_condition:
+                                pending_jobs.append(job)
+                            return
+                        env = worker_environment(args, worker, worker_tmp, package_root)
                     clear_directory_contents(worker_tmp)
                     worker_tmp.mkdir(parents=True, exist_ok=True)
-                    env["TMPDIR"] = str(worker_tmp)
-                    env["TEMP"] = str(worker_tmp)
-                    env["TMP"] = str(worker_tmp)
-                    env["LOCAL_TTS_TEMP_DIR"] = str(worker_tmp)
-                    if args.debug:
-                        env["LOCAL_TTS_DEBUG"] = "1"
-                should_serialize_bootstrap = args.serialize_gpu_bootstrap and worker.provider != "CPUExecutionProvider"
-                serialize = should_serialize_bootstrap and (persistent_client is None or not persistent_client.alive)
-                if serialize:
-                    print(f"[batch:bootstrap-lock] worker={worker.name} waiting", flush=True)
-                    gpu_bootstrap_lock.acquire()
-                    bootstrap.callback(gpu_bootstrap_lock.release)
-                    print(f"[batch:bootstrap-lock] worker={worker.name} acquired", flush=True)
                 debug_log(
                     args.debug,
                     lambda: f"worker_spawn worker={worker.name} provider={worker.provider} temp={worker_tmp} "
@@ -366,7 +377,7 @@ def run_worker(
                     segment_index=job.segment_index, segment_count=job.segment_count,
                 )
                 with scheduler_condition:
-                    statuses[worker.name] = WorkerStatus(chapter_title=job.chapter_title, active=True, started_at=started_at, idle_since=0.0)
+                    statuses[worker.name] = WorkerStatus(chapter_title=job.chapter_title, active=True, started_at=started_at, cpu_fallback=worker.provider == CPU)
                     snapshot = summary()
                 print_batch_summary(*snapshot)
                 job_log.parent.mkdir(parents=True, exist_ok=True)
@@ -404,13 +415,12 @@ def run_worker(
                         return
                     return_code, timed_out, saw_cuda_error = _monitor_process(
                         process, worker, job, args, handle, log_event, statuses, scheduler_condition,
-                        started_at, worker_phase, persistent_client, bootstrap if serialize else None, readers,
+                        started_at, worker_phase, persistent_client, None, readers,
                     )
             except Exception as exc:
                 log_event("worker_exception", error=repr(exc))
                 print(f"[batch:worker-error] worker={worker.name} chapter={job.chapter_index} error={exc!r}", flush=True)
             finally:
-                bootstrap.close()
                 try:
                     if persistent_client is None:
                         if process is not None and process.poll() is None:
@@ -439,7 +449,8 @@ def run_worker(
             partial = return_code == 75 and args.max_parts_per_run > 0
             may_retry = return_code != 0 and not partial and job.attempt <= args.max_retries and not job.fallback_locked
             pinned = may_retry and checkpoint_path_for(output_dir / job.output_subdir / job.output_name).exists()
-            recovery = (saw_cuda_error or timed_out) and worker.provider != "CPUExecutionProvider"
+            device_timeout = timed_out and worker.device_active
+            recovery = (saw_cuda_error or device_timeout) and worker.provider != "CPUExecutionProvider"
             recovery_seconds = max(args.gpu_recovery_seconds, 20.0 if args.aggressive_gpu_recovery else 1.0) if recovery else 0
             with scheduler_condition:
                 if return_code == 0:
@@ -452,7 +463,7 @@ def run_worker(
                     scheduler_condition.notify_all()
                 elif may_retry:
                     provider, locked = _resolve_retry_route(
-                        job, worker, statuses, provider_failed=saw_cuda_error or timed_out)
+                        job, worker, statuses, provider_failed=(saw_cuda_error or device_timeout) and getattr(args, "gpu_fallback_policy", "") != "strict")
                     retry_job = replace(job, attempt=job.attempt + 1,
                                         render_max_chars=job.render_max_chars if pinned else None,
                                         preferred_provider=provider, fallback_locked=locked)

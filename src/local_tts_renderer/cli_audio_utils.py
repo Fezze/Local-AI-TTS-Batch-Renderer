@@ -9,8 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from mutagen.easyid3 import EasyID3
-from mutagen.id3 import ID3, COMM, ID3NoHeaderError, TPUB
+from mutagen.id3 import ID3, COMM, ID3NoHeaderError, TPUB, TIT2, TRCK, TALB, TPE1, TPE2, TDRC
 
 try:
     import lameenc as _lameenc
@@ -231,27 +230,20 @@ def write_mp3_from_audio(audio: np.ndarray, sample_rate: int, mp3_path: Path, bi
 
 def write_mp3_tags(mp3_path: Path, title: str, track_number: int, metadata: AudioMetadata, album_title: str | None = None) -> None:
     try:
-        tags = EasyID3(str(mp3_path))
+        id3 = ID3(str(mp3_path))
     except ID3NoHeaderError:
-        tags = EasyID3()
-    tags["title"] = [title]
-    tags["tracknumber"] = [str(track_number)]
-    tags["album"] = [album_title or metadata.source_title]
-    if metadata.author:
-        tags["artist"] = [metadata.author]
-        tags["albumartist"] = [metadata.author]
-    if metadata.published_date:
-        tags["date"] = [metadata.published_date]
-    tags.save(str(mp3_path))
-
-    id3 = ID3(str(mp3_path))
+        id3 = ID3()
+    for frame, text in ((TIT2, title), (TRCK, str(track_number)), (TALB, album_title or metadata.source_title),
+                        (TPE1, metadata.author), (TPE2, metadata.author), (TDRC, metadata.published_date)):
+        if text:
+            id3.add(frame(encoding=3, text=[text]))
     if metadata.source_title:
         id3.delall("COMM")
         id3.add(COMM(encoding=3, lang="eng", desc="source", text=metadata.source_title))
     if metadata.publisher:
         id3.delall("TPUB")
         id3.add(TPUB(encoding=3, text=metadata.publisher))
-    id3.save(v2_version=3)
+    id3.save(str(mp3_path), v2_version=3)
 
 
 @contextlib.contextmanager

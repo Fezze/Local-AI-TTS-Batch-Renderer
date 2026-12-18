@@ -24,6 +24,9 @@ from .defaults import (
 class WorkerConfig:
     name: str
     provider: str
+    device_id: int = 0
+    lanes: int = 1
+    device_active: bool | None = None
 
 
 @dataclass
@@ -57,4 +60,5 @@ class WorkerStatus:
     eta_seconds: float = 0.0
     active: bool = False
     started_at: float = 0.0
+    cpu_fallback: bool = False
     idle_since: float = 0.0

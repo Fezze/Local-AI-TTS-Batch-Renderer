@@ -31,6 +31,7 @@ from .scheduler_queue import PendingJobs, select_list, is_short_section_title
 from .scheduler_logging import debug_log
 from .worker_snapshot import save_snapshot
 from .scheduler_completion import CompletionCache, is_job_complete
+from .execution_options import warmup
 from .scheduler_scan import build_jobs_for_source, load_document_for_jobs
 from .input_paths import validate_source_outputs
 from .render_guard import output_lease
@@ -158,7 +159,7 @@ def build_jobs(
             )
         source_chapters = document.chapters
         chapters = [chapter for chapter in source_chapters if chapter.text and chapter.text.strip()]
-        if chapters is not document.chapters:
+        if len(chapters) != len(source_chapters):
             document = SourceDocument(path=document.path, metadata=document.metadata, chapters=chapters, navigation=document.navigation)
         preserve_work_plan(output_dir, source_path, chapters, job_max_chars, duration_settings=duration_settings)
         snapshot = save_snapshot(output_dir, document,
@@ -255,6 +256,12 @@ def build_jobs(
     return jobs, skipped, chapter_cache_map
 
 
+def gpu_limit(args, large, shrink=1.0):
+    limit = getattr(args, "max_chars", 2**31 - 1)
+    base = args.gpu_large_chapter_max_chars if large else args.gpu_small_chapter_max_chars
+    return max(min(limit, DEFAULT_GPU_LARGE_CHAPTER_MIN_CHARS), int(min(limit, base) * shrink))
+
+
 def choose_worker_max_chars(worker: WorkerConfig, job: ChapterJob, args: argparse.Namespace) -> int:
     limit = getattr(args, "max_chars", 2**31 - 1)
     retry_base = 0.7 if getattr(args, "aggressive_gpu_recovery", False) else 0.8
@@ -264,11 +271,9 @@ def choose_worker_max_chars(worker: WorkerConfig, job: ChapterJob, args: argpars
         if is_short_section_title(job.chapter_title):
             base = int(base * 1.2)
         return max(min(limit, 350), int(min(limit, base) * retry_shrink))
-    if job.estimated_chunks >= DEFAULT_GPU_LARGE_CHAPTER_ESTIMATED_CHUNKS or job.estimated_chars >= DEFAULT_CPU_MAX_CHARS:
-        base = args.gpu_large_chapter_max_chars
-    else:
-        base = args.gpu_small_chapter_max_chars
-    return max(min(limit, DEFAULT_GPU_LARGE_CHAPTER_MIN_CHARS), int(min(limit, base) * retry_shrink))
+    large = (job.estimated_chunks >= DEFAULT_GPU_LARGE_CHAPTER_ESTIMATED_CHUNKS or
+             job.estimated_chars >= getattr(args, "gpu_large_chapter_threshold", DEFAULT_CPU_MAX_CHARS))
+    return gpu_limit(args, large, retry_shrink)
 
 
 def resolve_job_max_chars(worker: WorkerConfig, job: ChapterJob, args: argparse.Namespace) -> int:
@@ -321,7 +326,7 @@ def build_worker_command(
         "--heartbeat-seconds",
         str(args.heartbeat_seconds),
         "--warmup-text",
-        args.warmup_text,
+        warmup(args, job),
     ]
     if hasattr(args, "max_phoneme_chars"):
         command.extend(["--max-phoneme-chars", str(args.max_phoneme_chars)])
@@ -357,7 +362,7 @@ def select_next_job(
     if not pending_jobs:
         return None
 
-    gpu_active = any(name.startswith("gpu-") and status.active for name, status in statuses.items())
+    gpu_active = any(name.startswith("gpu-") and status.active and not status.cpu_fallback for name, status in statuses.items())
     budget = cpu_allowed_chunk_budget(statuses, worker.name) if worker.provider == "CPUExecutionProvider" else 0
     if isinstance(pending_jobs, PendingJobs):
         return pending_jobs.select(worker.provider, budget, gpu_active)

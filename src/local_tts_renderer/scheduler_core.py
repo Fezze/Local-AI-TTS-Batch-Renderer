@@ -97,7 +97,12 @@ def main() -> int:
         return 2
     print(f"[batch:plan] chapter_jobs={len(chapter_jobs)} skipped_completed={len(skipped_jobs)}", flush=True)
 
-    runtime = prepare_scheduler_runtime(args, inputs, output_dir)
+    try:
+        runtime = prepare_scheduler_runtime(args, inputs, output_dir)
+    except ValueError as exc:
+        plans.close()
+        print(str(exc))
+        return 2
     try:
         with RunnerLog(runtime.runner_log) as runner_log:
             return _execute(args, inputs, runtime, runner_log, plans, chapter_jobs, skipped_jobs, chapter_cache_map)
@@ -140,16 +145,16 @@ def _execute(args, inputs, runtime, runner_log, plans, chapter_jobs, skipped_job
         enabled=not args.no_console_controls,
     )
     args._scheduler_stop = threading.Event()
-    pending_jobs = PendingJobs(chapter_jobs, args.cpu_max_chars, args.gpu_short_first)
+    pending_jobs = PendingJobs(chapter_jobs, args.cpu_max_chars, args.gpu_short_first,
+                               getattr(args, "cpu_segment_policy", "allow"))
     pending_jobs.planning = len(inputs) > 1
     planning_error = None
-    gpu_bootstrap_lock = threading.Lock()
     debug_log(args.debug, lambda: f"pending_jobs_initialized={len(pending_jobs)} total_chunks={total_chunks}")
     batch_started_at = time.time()
     threads = [
         threading.Thread(
             target=run_worker,
-            args=(worker, pending_jobs, args, runner_log, runtime.python_exe, runtime.script_path, len(chapter_jobs), total_chunks, statuses, counters, scheduler_condition, batch_started_at, worker_temp_dirs, chapter_cache_map, gpu_bootstrap_lock),
+            args=(worker, pending_jobs, args, runner_log, runtime.python_exe, runtime.script_path, len(chapter_jobs), total_chunks, statuses, counters, scheduler_condition, batch_started_at, worker_temp_dirs, chapter_cache_map, None),
             daemon=True,
         )
         for worker in workers

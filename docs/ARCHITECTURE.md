@@ -213,3 +213,21 @@ Persistent workers reuse their parser, heartbeat timer and output reader.
 A bounded queue applies backpressure. Abandoning a monitor releases blocked
 producers so the process can drain and exit. Job logs flush on errors, at
 periodic intervals and at task completion.
+
+## Execution resources and ordered audio
+
+A worker owns its ONNX session. In shared CUDA mode the scheduler folds workers
+assigned to the same device into one process and maps their concurrency to up
+to four parallel calls on that session. Each process still renders one job at
+a time. A per-device file lock in the run directory protects session creation
+when startup serialization is enabled. CPU fallback replaces the session
+without changing the provider list on a session in use by another thread.
+The scheduler receives explicit device activity and fallback events.
+
+A single producer can prepare phonemes ahead of inference. Tokenization is
+serialized per session. A bounded set of futures lets inference overlap the
+ordered audio consumer, which alone writes samples, publishes files, updates
+progress and advances checkpoints. Speculative work never commits output.
+A failed or partial render cancels queued work and drains running calls.
+The Kokoro adapter preserves the installed 0.4.7 split algorithm, token padding,
+voice selection by token count, input types, speed and optional trimming.

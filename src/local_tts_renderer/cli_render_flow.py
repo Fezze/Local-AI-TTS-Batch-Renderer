@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from .synthesis import Pipeline
 from .audio_integrity import validate_samples
 from .render_guard import guarded_render
 from .atomic_io import write_json_atomic
@@ -61,41 +62,11 @@ def _manifest_chunk(chunk: Chunk, chapter: Chapter) -> dict:
     return manifest_chunk
 
 
-def render_chunk_audio(
-    kokoro,
-    chunk: Chunk,
-    chapter: Chapter,
-    position_in_chapter: int,
-    total_chapter_chunks: int,
-    voice: str,
-    lang: str,
-    trim_mode: str,
-    speed: float,
-    silence_ms: int,
-    keep_chunks: bool,
-    chunk_dir: Path,
-    expected_sample_rate: int | None,
-) -> tuple[np.ndarray, int, dict]:
-    create_audio = CREATE_AUDIO_WITH_RETRY
-    audio_parts, current_rate = create_audio(kokoro=kokoro, text=chunk.text, voice=voice, speed=speed, lang=lang, trim_mode=trim_mode)
-    audio = validate_samples(np.concatenate(audio_parts), current_rate)
-    if expected_sample_rate is not None and current_rate != expected_sample_rate:
-        raise RuntimeError(f"Sample rate changed from {expected_sample_rate} to {current_rate}.")
-
-    if keep_chunks:
-        chunk_dir.mkdir(parents=True, exist_ok=True)
-        chunk_path = chunk_dir / f"{chunk.index:04d}.wav"
-        if chunk_path.is_symlink():
-            raise ValueError(f"Unsafe chunk path: {chunk_path}")
-        sf.write(chunk_path, audio, current_rate)
-
-    if silence_ms > 0 and position_in_chapter < total_chapter_chunks:
-        silence = np.zeros(int(current_rate * silence_ms / 1000), dtype=np.float32)
-        audio = np.concatenate([audio, silence])
-
-    manifest_chunk = _manifest_chunk(chunk, chapter)
-
-    return audio, current_rate, manifest_chunk
+def synthesize_chunk(kokoro, chunk, voice, speed, lang, trim_mode):
+    started = time.time()
+    parts, rate = CREATE_AUDIO_WITH_RETRY(kokoro=kokoro, text=chunk.text, voice=voice, speed=speed,
+                                          lang=lang, trim_mode=trim_mode)
+    return started, validate_samples(parts[0] if len(parts) == 1 else np.concatenate(parts), rate), rate
 
 
 def save_safe_checkpoint(
@@ -196,9 +167,6 @@ def render_audio(
             start_index=next_start_index,
         )
         chapter_chunk_plan.append(chunks)
-        for chunk in chunks:
-            planned_manifest_chunks.append(dict(_manifest_chunk(chunk, chapter), chapter_index=chapter_index))
-            planned_chapter_indices.append(chapter_index)
         next_start_index += len(chunks)
     chapter_chunk_counts = [len(chunks) for chunks in chapter_chunk_plan]
     total_chunks = next_start_index - 1
@@ -225,6 +193,12 @@ def render_audio(
     )
     manifest_chunks: list[dict] = resume_state.get("manifest_chunks", []) if resume_state else []
     if resume_state:
+        for number, chunks in enumerate(chapter_chunk_plan, 1):
+            for chunk in chunks:
+                entry = _manifest_chunk(chunk, chapters[number - 1])
+                entry["chapter_index"] = number
+                planned_manifest_chunks.append(entry)
+                planned_chapter_indices.append(number)
         validate_resume_plan(
             resume_state,
             checkpoint_path,
@@ -296,6 +270,7 @@ def render_audio(
             fingerprint=fingerprint,
         )
     print("[run:render] start", flush=True)
+    pipeline = Pipeline(kokoro)
     heartbeat_stop, heartbeat_thread = start_progress_heartbeat(progress_state, heartbeat_seconds)
     try:
         for chapter_index, chapter in enumerate(chapters, start=1):
@@ -303,8 +278,9 @@ def render_audio(
                 continue
             chapter_start_index = chapter_start_indices[chapter_index - 1]
             chapter_end_index = chapter_start_index + chapter_chunk_counts[chapter_index - 1] - 1
-            chapter_chunks = list(chapter_chunk_plan[chapter_index - 1])
-            chapter_chunks = [chunk for chunk in chapter_chunks if chunk.index >= next_chunk_index]
+            chapter_chunks = chapter_chunk_plan[chapter_index - 1]
+            if next_chunk_index > chapter_start_index:
+                chapter_chunks = chapter_chunks[next_chunk_index - chapter_start_index:]
             if not chapter_chunks:
                 next_chunk_index = chapter_end_index + 1
                 next_chapter_index = chapter_index + 1
@@ -339,24 +315,24 @@ def render_audio(
                                       "next_chunk_index": next_chunk_index, "next_part_index": part_index}), flush=True)
                     raise PartialRunComplete()
             print(json.dumps({"chapter_start": True, "chapter_index": chapter_index, "chapter_title": chapter.title, "chunk_count": len(chapter_chunks)}), flush=True)
-            for position_in_chapter, chunk in enumerate(chapter_chunks, start=1):
+            def generate(item):
+                return synthesize_chunk(kokoro, item, voice, speed, lang, trim_mode)
+
+            check_termination()
+            ordered = pipeline.ordered(chapter_chunks, generate, lang)
+            for position_in_chapter, (chunk, result) in enumerate(ordered, start=1):
                 check_termination()
-                chunk_started_at = time.time()
-                audio, current_rate, manifest_chunk = render_chunk_audio(
-                    kokoro=kokoro,
-                    chunk=chunk,
-                    chapter=chapter,
-                    position_in_chapter=position_in_chapter,
-                    total_chapter_chunks=len(chapter_chunks),
-                    voice=voice,
-                    lang=lang,
-                    trim_mode=trim_mode,
-                    speed=speed,
-                    silence_ms=silence_ms,
-                    keep_chunks=keep_chunks,
-                    chunk_dir=chunk_dir,
-                    expected_sample_rate=sample_rate,
-                )
+                chunk_started_at, audio, current_rate = result
+                if sample_rate is not None and current_rate != sample_rate:
+                    raise RuntimeError(f"Sample rate changed from {sample_rate} to {current_rate}.")
+                if keep_chunks:
+                    chunk_dir.mkdir(parents=True, exist_ok=True)
+                    chunk_path = chunk_dir / f"{chunk.index:04d}.wav"
+                    if chunk_path.is_symlink():
+                        raise ValueError(f"Unsafe chunk path: {chunk_path}")
+                    sf.write(chunk_path, audio, current_rate)
+                manifest_chunk = (planned_manifest_chunks[chunk.index - 1] if planned_manifest_chunks
+                                  else _manifest_chunk(chunk, chapter))
                 if sample_rate is None:
                     sample_rate = current_rate
                     max_part_samples = max(1, int(sample_rate * max_part_minutes * 60))
@@ -383,6 +359,8 @@ def render_audio(
                 if not current_writer.chapter_titles or current_writer.chapter_titles[-1] != chapter.title:
                     current_writer.chapter_titles.append(chapter.title)
                 current_writer.write_audio(audio)
+                if silence_ms > 0 and position_in_chapter < len(chapter_chunks):
+                    current_writer.write_silence(int(current_rate * silence_ms / 1000))
                 manifest_chunk["chapter_index"] = chapter_index
                 manifest_chunks.append(manifest_chunk)
                 next_chunk_index = chunk.index + 1
@@ -456,6 +434,7 @@ def render_audio(
     finally:
         if current_writer is not None:
             current_writer.abort()
+        pipeline.close()
         heartbeat_stop.set()
         if heartbeat_thread is not None:
             heartbeat_thread.join(timeout=1.0)

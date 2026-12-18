@@ -91,6 +91,8 @@ def argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temp-dir", help="Optional temp directory used by runtime dependencies such as phonemizer.")
     parser.add_argument("--warmup-text", default=DEFAULT_WARMUP_TEXT, help="Optional short warmup text. Empty disables warmup.")
     parser.add_argument("--max-parts-per-run", type=int, default=0, help="Optional limit of closed parts per process run. 0 disables splitting.")
+    from .execution_options import add_options
+    add_options(parser)
     return parser
 
 
@@ -134,29 +136,36 @@ def enable_windows_espeak_fallback() -> None:
     original_init = espeak_api.EspeakAPI.__init__
     original_delete = espeak_api.EspeakAPI._delete
 
+    denied = set()
+
     def patched_init(self, library, data_path):
+        if str(library) not in denied:
+            try:
+                return original_init(self, library, data_path)
+            except PermissionError:
+                denied.add(str(library))
+        load_direct(self, library, data_path)
+
+    def load_direct(self, library, data_path):
+        encoded_data_path = None if data_path is None else str(data_path).encode("utf-8")
         try:
-            return original_init(self, library, data_path)
-        except PermissionError:
-            encoded_data_path = None if data_path is None else str(data_path).encode("utf-8")
-            try:
-                espeak_lib = ctypes.cdll.LoadLibrary(str(library))
-                library_path = espeak_api.EspeakAPI._shared_library_path(espeak_lib)
-                del espeak_lib
-            except OSError as error:
-                raise RuntimeError(f"failed to load espeak library: {str(error)}") from None
+            espeak_lib = ctypes.cdll.LoadLibrary(str(library))
+            library_path = espeak_api.EspeakAPI._shared_library_path(espeak_lib)
+            del espeak_lib
+        except OSError as error:
+            raise RuntimeError(f"failed to load espeak library: {str(error)}") from None
 
-            self._tempdir = tempfile.mkdtemp()
-            atexit.register(self._delete_win32)
-            self._library = ctypes.cdll.LoadLibrary(str(library_path))
-            try:
-                if self._library.espeak_Initialize(0x02, 0, encoded_data_path, 0) <= 0:
-                    raise RuntimeError("failed to initialize espeak shared library")
-            except AttributeError:
-                raise RuntimeError("failed to load espeak library") from None
+        self._tempdir = tempfile.mkdtemp()
+        atexit.register(self._delete_win32)
+        self._library = ctypes.cdll.LoadLibrary(str(library_path))
+        try:
+            if self._library.espeak_Initialize(0x02, 0, encoded_data_path, 0) <= 0:
+                raise RuntimeError("failed to initialize espeak shared library")
+        except AttributeError:
+            raise RuntimeError("failed to load espeak library") from None
 
-            self._library_path = library_path
-            print(json.dumps({"espeak_copy_fallback": True, "library_path": str(library_path)}), flush=True)
+        self._library_path = library_path
+        print(json.dumps({"espeak_copy_fallback": True, "library_path": str(library_path)}), flush=True)
 
     def patched_delete(library, tempdir):
         try:
@@ -234,14 +243,14 @@ def ensure_model_files(model_dir: Path) -> tuple[Path, Path]:
                                parent_verification=os.environ.get("_LOCAL_TTS_VERIFIED_ASSETS"))
 
 
-def get_onnxruntime():
+def get_onnxruntime(*, preload=True):
     global _ORT
     if _ORT is None:
         print("[run:bootstrap] loading onnxruntime...", flush=True)
         import onnxruntime as ort  # type: ignore
 
         preload_dlls = getattr(ort, "preload_dlls", None)
-        if callable(preload_dlls):
+        if preload and callable(preload_dlls):
             try:
                 preload_dlls(directory="")
             except Exception as exc:
@@ -261,7 +270,8 @@ def get_kokoro_class():
 
 
 def configure_onnx_provider(provider_priority: list[str] | None = None) -> str:
-    ort = get_onnxruntime()
+    explicit = os.environ.get("ONNX_PROVIDER") or (provider_priority or [None])[0]
+    ort = get_onnxruntime(preload=explicit != "CPUExecutionProvider")
     available = list(runtime_providers(ort.get_available_providers))
     requested = os.environ.get("ONNX_PROVIDER")
     requested_list = [requested] if requested else []

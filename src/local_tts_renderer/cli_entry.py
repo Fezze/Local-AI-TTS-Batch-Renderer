@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sys
 import time
@@ -9,6 +10,8 @@ from pathlib import Path
 from .cli_audio_utils import create_audio_with_retry, write_mp3_from_wav
 from .worker_snapshot import SnapshotReader
 from .render_guard import validate_output_names, validate_settings
+from .execution_options import CPU
+from .inference_session import ProviderFailure, create_engine
 from .work_planning import select_chapter_text
 from .input_paths import expand_pattern, validate_source_outputs
 from .cli_models import PartialRunComplete
@@ -103,16 +106,19 @@ def initialize_session(args, output_dir):
         "voices": {"name": voices_path.name, "size": voices_path.stat().st_size},
     }
     provider_priority = parse_provider_priority(args.providers)
+    expected = os.environ.get("ONNX_PROVIDER") or provider_priority[0]
     provider = configure_onnx_provider(provider_priority=provider_priority)
+    if provider == CPU and expected != CPU:
+        policy = getattr(args, "gpu_fallback_policy", "auto")
+        if policy == "strict" or (policy == "retry" and os.getenv("_LOCAL_TTS_GPU_ASSIGNED")):
+            raise ProviderFailure(f"Unavailable provider {expected}")
+        print("[run:provider] CPUExecutionProvider", flush=True)
     ort = get_onnxruntime()
     print(json.dumps({"onnx_provider_preference": provider, "available_providers": list(runtime_providers(ort.get_available_providers)), "runtime_temp_dir": str(runtime_temp_dir)}), flush=True)
     KokoroClass = get_kokoro_class()
     print("[run:bootstrap] creating kokoro session...", flush=True)
-    kokoro = KokoroClass(str(model_path), str(voices_path))
+    kokoro = create_engine(ort, KokoroClass, model_path, voices_path, provider, args)
     check_termination()
-    if getattr(args, "_persistent_worker", False):
-        from .worker_tokenizer import reuse_phonemizer
-        reuse_phonemizer(kokoro)
     print(json.dumps({"session_providers": kokoro.sess.get_providers()}), flush=True)
     if args.warmup_text and args.warmup_text.strip():
         print("[run:warmup] start", flush=True)
@@ -129,6 +135,8 @@ def initialize_session(args, output_dir):
             print(f"[run:warmup] done elapsed={time.time() - warmup_start:.2f}s", flush=True)
         except Exception as exc:
             print(f"[run:warmup] failed error={exc}", flush=True)
+            if provider != CPU:
+                raise ProviderFailure(f"warmup failed: {exc}") from exc
 
     print(json.dumps({"event": "session_metrics", "initialization_seconds": time.monotonic() - initialized_at}), flush=True)
     return kokoro, model_identity
@@ -223,7 +231,10 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
         else:
             document = _load_document_for_source(source_path, md_single_chapter, max_chapter_chars, md_chapter_heading_level)
         chapters = document.chapters
-        chapters = [chapter for chapter in chapters if chapter.text and chapter.text.strip()]
+        if source_document is None and not args.chapter_cache:
+            filtered = [chapter for chapter in chapters if chapter.text and chapter.text.strip()]
+            if len(filtered) != len(chapters):
+                chapters = filtered
         if not chapters:
             print(f"Skipped {source_path}: no readable chapters after cleaning.", file=sys.stderr)
             continue
@@ -251,8 +262,9 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
                     print(str(exc), file=sys.stderr)
                     return 2
             chapter_group = original_chapter.group
-            group_dir_map, chapter_numbers = build_output_layout(chapters, document.navigation)
-            chapter_position = chapter_numbers[args.chapter_index]
+            if not args.output_name or (not args.output_subdir and chapter_group):
+                group_dir_map, chapter_numbers = build_output_layout(chapters, document.navigation)
+                chapter_position = chapter_numbers[args.chapter_index]
             chapter_title = original_chapter.title
             output_name = args.output_name or f"{chapter_position:02d}-{sanitize_filename_component(chapter_title)}"
             chapter_subdir = Path(args.output_subdir) if args.output_subdir else Path()

@@ -33,6 +33,7 @@ def test_one_session_multiple_segments_and_document_switch(tmp_path, monkeypatch
         return original(*a)
     monkeypatch.setattr(cli_entry, 'initialize_session', initialize)
     monkeypatch.setattr(cli_entry, '_load_document_for_source', lambda *a: pytest.fail('EPUB reparsed'))
+    monkeypatch.setattr(cli_entry, 'build_output_layout', lambda *_: pytest.fail('redundant layout'))
     output = io.StringIO()
     worker_server.serve(commands_for(chosen, args, caches | other_caches), output)
     events = [json.loads(line) for line in output.getvalue().splitlines()]

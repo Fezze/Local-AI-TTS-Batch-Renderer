@@ -9,6 +9,7 @@ from .providers import build_worker_provider_list, parse_provider_priority, prob
 from .scheduler_jobs import prepare_worker_temp_dirs
 from .scheduler_logging import debug_log
 from .scheduler_types import WorkerConfig
+from .execution_options import CPU, CUDA, thread_budget, effective_limit
 
 
 @dataclass(frozen=True)
@@ -24,8 +25,9 @@ class SchedulerRuntimeSetup:
     worker_temp_dirs: dict[str, Path]
 
 
-def build_worker_configs(worker_providers: list[str]) -> list[WorkerConfig]:
+def build_worker_configs(worker_providers: list[str], devices=(0,), shared=False) -> list[WorkerConfig]:
     workers: list[WorkerConfig] = []
+    shared_workers = {}
     gpu_index = 0
     cpu_index = 0
     for provider in worker_providers:
@@ -34,7 +36,15 @@ def build_worker_configs(worker_providers: list[str]) -> list[WorkerConfig]:
             workers.append(WorkerConfig(name=f"cpu-{cpu_index}", provider=provider))
         else:
             gpu_index += 1
-            workers.append(WorkerConfig(name=f"gpu-{gpu_index}", provider=provider))
+            device = devices[(gpu_index - 1) % len(devices)] if provider == CUDA else 0
+            if shared and provider == CUDA and device in shared_workers:
+                existing = shared_workers[device]
+                existing.lanes = min(4, existing.lanes + 1)
+                continue
+            worker = WorkerConfig(name=f"gpu-{gpu_index}", provider=provider, device_id=device)
+            workers.append(worker)
+            if provider == CUDA:
+                shared_workers[device] = worker
     return workers
 
 
@@ -52,7 +62,18 @@ def prepare_scheduler_runtime(args, inputs: list[Path], output_dir: Path) -> Sch
         cpu_workers=args.cpu_workers,
         provider_priority=provider_priority,
     )
-    workers = build_worker_configs(worker_providers)
+    if (getattr(args, "gpu_fallback_policy", "auto") == "strict" and args.gpu_workers > 0
+            and all(p == CPU for p in worker_providers)):
+        raise ValueError("Strict GPU policy requires an available GPU provider")
+    workers = build_worker_configs(worker_providers, getattr(args, "gpu_device_ids", (0,)),
+                                   getattr(args, "gpu_session_mode", "") == "shared")
+    worker_providers = [w.provider for w in workers]
+    args._thread_budget = thread_budget(len(workers))
+    if hasattr(args, "gpu_large_chapter_max_chars"):
+        from .scheduler_jobs import gpu_limit
+        caps = [effective_limit(args, gpu_limit(args, large)) for large in (False, True)]
+        print(f"[batch:gpu] small_limit={caps[0]} large_limit={caps[1]} "
+              f"same_effective_limit={caps[0] == caps[1]} threads_per_session={args._thread_budget}", flush=True)
     from .model_bootstrap import verified_assets
     args._output_path = str(output_dir)
     if hasattr(args, "model_dir"):

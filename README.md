@@ -362,3 +362,37 @@ Windows:
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for regression expectations and
 environment repair. Active work lives only in [BACKLOG.md](BACKLOG.md). The latest
 review snapshot is [docs/reviews/2026-07-project-audit.md](docs/reviews/2026-07-project-audit.md).
+
+## GPU resource controls
+
+Batch example for two concurrent calls sharing one CUDA session on the first
+visible card, with CPU rendering disabled:
+
+```bash
+bash scripts/start-batch.sh --input book.epub --gpu-workers 2 --cpu-workers 0 \
+  --gpu-device-ids 0 --gpu-session-mode shared --gpu-fallback-policy strict
+```
+
+| Option | Behavior |
+| --- | --- |
+| `--gpu-device-ids 0,1` | Assign CUDA workers round-robin. Defaults to 0. Single CLI uses the first ID. |
+| `--gpu-session-mode isolated\|shared` | Isolated by default. Shared uses one batch worker per CUDA device and up to four parallel calls within a job. |
+| `--gpu-inflight 1..4` | Concurrent calls per GPU session, default 1. Shared uses at least the worker count on the card, capped at 4. |
+| `--gpu-prefetch-chunks 0..8` | Additional prepared inputs, default 2. Zero disables speculative tokenization. |
+| `--audio-queue-depth 1..8` | Extra results that can wait for the ordered writer, default 1. |
+| `--gpu-memory-limit-mb auto` | Accepts a positive MiB limit for each CUDA arena. Total VRAM can be higher. |
+| `--gpu-arena-strategy power-of-two\|requested` | CUDA arena growth, default power-of-two. |
+| `--gpu-cudnn-search exhaustive\|heuristic\|default` | Convolution search, default exhaustive. |
+| `--gpu-max-workspace on\|off` | cuDNN workspace policy, default on. |
+| `--gpu-intra-op-threads`, `--cpu-intra-op-threads` | Positive count or auto. Batch divides available cores among processes. Single CLI auto uses ORT defaults. |
+| `--ort-spinning off\|on` | Active thread waiting, off by default. |
+| `--gpu-fallback-policy auto\|strict\|retry` | Auto can switch a failed session to CPU. Strict rejects GPU provider fallback. Retry returns provider failures to the scheduler for normal retry routing. Explicit CPU workers still run. |
+| `--phoneme-diagnostics off\|on` | Enable optional word count mismatch reporting. |
+| `--gpu-idle-release-seconds 0` | Batch only. A positive interval closes idle GPU workers. |
+| `--gpu-large-chapter-threshold 12000` | Batch character threshold independent of CPU budget. Existing chunk count threshold also applies. |
+| `--cpu-segment-policy allow\|budget` | Batch only. Budget applies CPU eligibility limits to segments while GPUs are busy. |
+| `--warmup-policy always\|persistent\|long\|off` | Batch only. Long skips warmup for subprocess jobs estimated at three chunks or fewer. |
+
+The batch startup message reports effective small and large chunk limits.
+Global and secondary limits can make them identical. Extra concurrency may
+increase memory use. These controls do not change the model or voice data.

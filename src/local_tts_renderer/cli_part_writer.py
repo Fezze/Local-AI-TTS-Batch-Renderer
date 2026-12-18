@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from functools import lru_cache
 import numpy as np
 import soundfile as sf
 
@@ -104,11 +105,28 @@ class OutputPartWriter:
                 for wav, mp3 in pairs
             ]})
 
+    @staticmethod
+    @lru_cache(maxsize=8)
+    def _silence(count):
+        return np.zeros(count, dtype=np.float32)
+
+    def write_silence(self, count):
+        if count:
+            self._encode(self._silence(count))
+
     def write_audio(self, audio: np.ndarray) -> None:
-        mono_audio = validate_samples(audio, self.sample_rate)
+        self._encode(validate_samples(audio, self.sample_rate))
+
+    def _encode(self, mono_audio):
         if self.wav_file is not None:
             self.wav_file.write(mono_audio)
-        pcm = (np.clip(mono_audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+        size = len(mono_audio)
+        if not hasattr(self, "_samples") or self._samples.size < size:
+            self._samples = np.empty(size, dtype=np.float32)
+            self._pcm = np.empty(size, dtype=np.int16)
+        samples, pcm = self._samples[:size], self._pcm[:size]
+        np.clip(mono_audio, -1.0, 1.0, out=samples)
+        np.multiply(samples, 32767.0, out=pcm, casting="unsafe")
         self.mp3_handle.write(self.encoder.encode(pcm.tobytes()))
         self.samples_written += len(mono_audio)
 
@@ -130,6 +148,10 @@ class OutputPartWriter:
             self.final_stem_override,
             force_numbered_first_part=force_numbered_first_part,
         )
+        if self.audio_metadata is not None:
+            album = get_group_leaf_title(self.group_name) if self.group_name else self.audio_metadata.source_title
+            track = extract_track_number(final_mp3_path.stem, self.part_index)
+            write_mp3_tags(self.mp3_path, final_title, track, self.audio_metadata, album_title=album)
         with cross_process_io_gate(self.io_gate_lock_path):
             moves: list[tuple[Path, Path]] = []
             if not self.mp3_only and self.wav_path != final_wav_path:
@@ -149,10 +171,6 @@ class OutputPartWriter:
                 source.replace(destination)
             self.wav_path = final_wav_path
             self.mp3_path = final_mp3_path
-            if self.audio_metadata is not None:
-                album_title = get_group_leaf_title(self.group_name) if self.group_name else self.audio_metadata.source_title
-                track_number = extract_track_number(self.mp3_path.stem, self.part_index)
-                write_mp3_tags(self.mp3_path, final_title, track_number, self.audio_metadata, album_title=album_title)
         part_payload = {
             "part": self.part_index,
             "mp3_sha256": digest_file(self.mp3_path),

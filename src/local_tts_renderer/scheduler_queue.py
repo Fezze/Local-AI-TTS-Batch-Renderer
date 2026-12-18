@@ -19,13 +19,16 @@ def job_key(job):
     return job.estimated_chunks, job.estimated_chars, job.chapter_index
 
 
-def unrestricted(job, limit):
+def unrestricted(job, limit, policy="allow"):
+    if policy == "budget" and job.segment_count > 1:
+        return False
     return is_short_section_title(job.chapter_title) or (
         job.segment_count > 1 and (job.output_part_minutes is not None or job.estimated_chars <= limit))
 
 
 class PendingJobs:
-    def __init__(self, jobs, cpu_max_chars, gpu_short_first):
+    def __init__(self, jobs, cpu_max_chars, gpu_short_first, policy="allow"):
+        self.policy = policy
         self.limit = cpu_max_chars
         self.short_first = gpu_short_first
         self._next = count()
@@ -50,7 +53,7 @@ class PendingJobs:
         gpu_key = key if self.short_first else tuple(-value for value in key)
         heappush(self._heaps[('gpu', job.preferred_provider)], (gpu_key, ticket))
         if job.preferred_provider is None:
-            if unrestricted(job, self.limit):
+            if unrestricted(job, self.limit, self.policy):
                 heappush(self._heaps['ready'], entry)
             elif job.estimated_chars <= self.limit:
                 heappush(self._heaps['limited'], entry)

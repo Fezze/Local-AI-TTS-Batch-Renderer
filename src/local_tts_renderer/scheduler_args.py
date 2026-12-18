@@ -135,6 +135,8 @@ def parse_args() -> argparse.Namespace:
         action="store_false",
         help="Disable serialized GPU bootstrap and allow parallel ONNX Runtime initialization.",
     )
+    from .execution_options import add_options
+    add_options(parser, batch=True)
     return parser.parse_args()
 
 
