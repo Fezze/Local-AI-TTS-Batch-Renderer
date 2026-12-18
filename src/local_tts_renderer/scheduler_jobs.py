@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 from itertools import repeat
-import json
 import multiprocessing
 import os
 import re
@@ -24,6 +23,7 @@ from .sources import SourceChapter, SourceDocument
 from .defaults import (
     DEFAULT_CPU_MAX_CHARS,
     DEFAULT_MAX_PART_MINUTES,
+    DEFAULT_LANG, DEFAULT_VOICE, DEFAULT_TRIM_MODE,
     DEFAULT_SPEED,
     DEFAULT_SILENCE_MS,
     DEFAULT_GPU_LARGE_CHAPTER_ESTIMATED_CHUNKS,
@@ -33,7 +33,9 @@ from .scheduler_logging import debug_log
 from .worker_snapshot import save_snapshot
 from .scheduler_completion import CompletionCache, is_job_complete
 from .scheduler_scan import build_jobs_for_source, load_document_for_jobs
-from .input_paths import source_cache_key, validate_source_outputs
+from .input_paths import validate_source_outputs
+from .render_guard import output_lease
+from .atomic_io import write_json_atomic
 from .work_planning import DEFAULT_JOB_MAX_CHARS, split_chapter_job, select_chapter_text
 from .duration_planning import duration_plan_settings, duration_text_ranges
 from .work_plan_state import preserve_work_plan
@@ -74,15 +76,16 @@ def cpu_idle_wait_seconds(
 def reset_job_for_fresh_run(output_dir: Path, job: ChapterJob) -> tuple[Path, ...]:
     output_root = output_dir / job.output_subdir
     manifest_root = output_root / job.output_name
-    return reset_render_artifacts(
-        base_output_dir=output_dir,
-        output_root=output_root,
-        manifest_path=manifest_path_for(manifest_root),
-        checkpoint_path=checkpoint_path_for(manifest_root),
-        chunk_dir=manifest_root.parent / f"{manifest_root.name}-chunks",
-        final_stem_override=job.output_name,
-        include_manifest=True,
-    )
+    with output_lease(output_dir, output_root, job.output_name):
+        return reset_render_artifacts(
+            base_output_dir=output_dir,
+            output_root=output_root,
+            manifest_path=manifest_path_for(manifest_root),
+            checkpoint_path=checkpoint_path_for(manifest_root),
+            chunk_dir=manifest_root.parent / f"{manifest_root.name}-chunks",
+            final_stem_override=job.output_name,
+            include_manifest=True,
+        )
 
 
 def _load_pinned_render_max_chars(output_dir: Path, job: ChapterJob) -> int | None:
@@ -108,6 +111,7 @@ def build_jobs(
     silence_ms: int = DEFAULT_SILENCE_MS,
     max_chars: int = DEFAULT_MAX_CHARS,
     max_phoneme_chars: int = 0,
+    render_settings: dict | None = None,
 ) -> tuple[list[ChapterJob], list[ChapterJob], dict[Path, Path]]:
     effective_max_chars = min(max_chars, max_phoneme_chars) if max_phoneme_chars > 0 else max_chars
     duration_settings = (duration_plan_settings(max_part_minutes, speed, silence_ms, effective_max_chars)
@@ -132,7 +136,7 @@ def build_jobs(
                 repeat(job_max_chars),
                 repeat(max_chars),
                 repeat(max_phoneme_chars),
-                repeat(max_part_minutes), repeat(speed), repeat(silence_ms),
+                repeat(max_part_minutes), repeat(speed), repeat(silence_ms), repeat(render_settings),
             )
             results = list(source_results)
         jobs = [job for source_jobs, _, _ in results for job in source_jobs]
@@ -147,8 +151,6 @@ def build_jobs(
     jobs: list[ChapterJob] = []
     skipped: list[ChapterJob] = []
     chapter_cache_map: dict[Path, Path] = {}
-    cache_root = output_dir / ".cache" / "chapter-index"
-    cache_root.mkdir(parents=True, exist_ok=True)
     scan_cache_root = output_dir / ".cache" / "source-scan"
     scan_cache_root.mkdir(parents=True, exist_ok=True)
     scan_started_at = {source_path: time.time() for source_path in inputs}
@@ -178,15 +180,9 @@ def build_jobs(
         if chapters is not document.chapters:
             document = SourceDocument(path=document.path, metadata=document.metadata, chapters=chapters, navigation=document.navigation)
         preserve_work_plan(output_dir, source_path, chapters, job_max_chars, duration_settings=duration_settings)
-        snapshot = save_snapshot(output_dir, document)
-        cache_key = source_cache_key(source_path)
-        cache_path = cache_root / f"{cache_key}.json"
-        cache_payload = [
-            {"title": chapter.title, "text": chapter.text, "group": chapter.group}
-            for chapter in chapters
-        ]
-        cache_path.write_text(json.dumps(cache_payload, ensure_ascii=False), encoding="utf-8")
-        chapter_cache_map[source_path] = cache_path
+        snapshot = save_snapshot(output_dir, document,
+                                 markdown=(md_single_chapter, max_chapter_chars, md_chapter_heading_level))
+        chapter_cache_map[source_path] = snapshot
         if not cache_hit:
             print(
                 f"[batch:scan] chapters_loaded path={source_path} chapters={len(chapters)} "
@@ -204,7 +200,12 @@ def build_jobs(
         source_slug = slugify(source_path.stem)
         source_jobs_before = len(jobs)
         source_skipped_before = len(skipped)
-        completion_cache: CompletionCache = {}
+        part_minutes = max_part_minutes * (1 + duration_settings["tolerance"]) if duration_settings else max_part_minutes
+        settings = dict(voice=DEFAULT_VOICE, lang=DEFAULT_LANG, speed=speed, silence_ms=silence_ms,
+                        trim_mode=DEFAULT_TRIM_MODE, max_part_minutes=part_minutes,
+                        mp3_only=True, keep_chunks=False)
+        settings.update(render_settings or {})
+        completion_cache = CompletionCache(chapters, settings)
         for chapter_index, chapter in enumerate(chapters, start=1):
             title_component = sanitize_filename_component(chapter.title)
             output_subdir = Path(source_slug)
@@ -223,6 +224,7 @@ def build_jobs(
             job = ChapterJob(
                 source_path=source_path,
                 document_snapshot=str(snapshot),
+                fresh_pending=fresh,
                 chapter_index=chapter_index,
                 chapter_title=chapter.title,
                 output_subdir=str(output_subdir),
@@ -277,18 +279,19 @@ def is_short_section_title(title: str) -> bool:
 
 
 def choose_worker_max_chars(worker: WorkerConfig, job: ChapterJob, args: argparse.Namespace) -> int:
+    limit = getattr(args, "max_chars", 2**31 - 1)
     retry_base = 0.7 if getattr(args, "aggressive_gpu_recovery", False) else 0.8
     retry_shrink = retry_base ** max(job.attempt - 1, 0)
     if worker.provider == "CPUExecutionProvider":
         base = args.cpu_worker_max_chars
         if is_short_section_title(job.chapter_title):
             base = int(base * 1.2)
-        return max(350, int(base * retry_shrink))
+        return max(min(limit, 350), int(min(limit, base) * retry_shrink))
     if job.estimated_chunks >= DEFAULT_GPU_LARGE_CHAPTER_ESTIMATED_CHUNKS or job.estimated_chars >= DEFAULT_CPU_MAX_CHARS:
         base = args.gpu_large_chapter_max_chars
     else:
         base = args.gpu_small_chapter_max_chars
-    return max(DEFAULT_GPU_LARGE_CHAPTER_MIN_CHARS, int(base * retry_shrink))
+    return max(min(limit, DEFAULT_GPU_LARGE_CHAPTER_MIN_CHARS), int(min(limit, base) * retry_shrink))
 
 
 def resolve_job_max_chars(worker: WorkerConfig, job: ChapterJob, args: argparse.Namespace) -> int:
@@ -343,7 +346,7 @@ def build_worker_command(
         "--warmup-text",
         args.warmup_text,
     ]
-    if getattr(args, "max_phoneme_chars", 0) > 0:
+    if hasattr(args, "max_phoneme_chars"):
         command.extend(["--max-phoneme-chars", str(args.max_phoneme_chars)])
     if getattr(args, "md_single_chapter", False):
         command.append("--md-single-chapter")
@@ -355,6 +358,8 @@ def build_worker_command(
         command.extend(["--chapter-text-start", str(job.text_start), "--chapter-text-end", str(job.text_end)])
     if cache_path is not None:
         command.extend(["--chapter-cache", str(cache_path)])
+    if job.fresh_pending:
+        command.append("--fresh")
     if args.force:
         command.append("--force")
     if args.keep_chunks:
@@ -448,6 +453,8 @@ def clear_directory_contents(path: Path) -> None:
 def prepare_worker_temp_dirs(workers: list[WorkerConfig]) -> tuple[Path, dict[str, Path]]:
     run_tmp_root = Path(tempfile.gettempdir()).resolve() / "local-tts-batch" / f"pid-{os.getpid()}"
     run_tmp_root.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(run_tmp_root / "owner.json",
+                      {"pid": os.getpid(), "project": str(Path(__file__).resolve().parents[2])})
     worker_dirs: dict[str, Path] = {}
     for worker in workers:
         worker_dir = run_tmp_root / worker.name

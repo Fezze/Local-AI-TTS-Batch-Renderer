@@ -5,7 +5,9 @@ import re
 from pathlib import Path
 from collections.abc import Iterable, Sequence
 
-from .part_naming import split_numbered_title
+from .audio_integrity import valid_audio
+from .artifact_paths import _artifact_roots, _owned_stem, owned_path
+from .part_naming import manifest_path_for, checkpoint_path_for
 from .cli_audio_utils import build_temp_part_base_name, compute_part_output_paths
 from .cli_resume import ResumeCheckpointError, remove_exact_artifacts
 from .document_helpers import sanitize_filename_component
@@ -45,32 +47,33 @@ def pending_part_paths(
     )
 
 
-def _owned_stem(stem: str, final_stem_override: str) -> bool:
-    normalized = sanitize_filename_component(final_stem_override)
-    if stem in {final_stem_override, normalized}:
-        return True
-    # The writer preserves spaced hyphens in the first part and uses compact
-    # hyphens in subsequent numbered parts. Accept exactly those two forms.
-    for variant in (normalized, re.sub(r"\s*-\s*", "-", normalized).strip()):
-        chapter_match = split_numbered_title(variant)
-        if chapter_match:
-            chapter_number, title = chapter_match
-            if re.fullmatch(rf"{re.escape(chapter_number)}-\d+ - {re.escape(title.strip())}", stem):
-                return True
-        elif re.fullmatch(rf"\d+-{re.escape(variant)}", stem):
-            return True
-    return bool(re.fullmatch(rf"\d+-tmp-{re.escape(normalized)}-part-\d+", stem))
+def pending_inventory(root):
+    return root.with_name(root.name + ".pending.json")
 
 
-def _artifact_roots(
-    base_output_dir: Path,
-    output_root: Path,
-) -> tuple[Path, Path]:
-    relative_root = output_root.relative_to(base_output_dir)
-    return (
-        base_output_dir / "wav" / relative_root,
-        base_output_dir / "mp3" / relative_root,
-    )
+def _document_files(base, root):
+    for record, key in ((manifest_path_for(root), "parts"), (checkpoint_path_for(root), "output_parts"),
+                        (pending_inventory(root), "pending")):
+        items = (read_untrusted_resume_state(record) or {}).get(key)
+        if not isinstance(items, list):
+            continue
+        for part in items:
+            if not isinstance(part, dict) or type(part.get("part")) is not int:
+                continue
+            number = part["part"]
+            titles = part.get("chapter_titles")
+            names = {f"{number:02d}-_part-{number:02d}", f"_part-{number:02d}"}
+            if number == 1:
+                names.add(root.name)
+            if isinstance(titles, list) and titles and isinstance(titles[0], str):
+                title = sanitize_filename_component(titles[0])
+                names.add(f"{number:02d}-{title}")
+                if number == 1 and part.get("group"):
+                    names.add(title)
+            for kind in ("mp3", "wav"):
+                path = owned_path(base, root, None, kind, part.get(kind + "_path"))
+                if path and path.stem in names and path.is_file():
+                    yield path
 
 
 def list_render_artifacts(
@@ -81,6 +84,8 @@ def list_render_artifacts(
 ) -> tuple[Path, ...]:
     """List audio paths owned by one render job, based only on its output identity."""
 
+    if final_stem_override is None:
+        return tuple(dict.fromkeys(_document_files(base_output_dir, output_root)))
     owned: list[Path] = []
     for directory, suffix in zip(
         _artifact_roots(base_output_dir, output_root),
@@ -89,11 +94,11 @@ def list_render_artifacts(
     ):
         if not directory.exists():
             continue
-        candidates = directory.rglob(f"*{suffix}") if final_stem_override is None else directory.iterdir()
+        candidates = directory.iterdir()
         for path in candidates:
             if path.suffix.lower() != suffix or not (path.is_file() or path.is_symlink()):
                 continue
-            if final_stem_override is None or _owned_stem(path.stem, final_stem_override):
+            if _owned_stem(path.stem, final_stem_override):
                 owned.append(path)
     return tuple(owned)
 
@@ -105,6 +110,7 @@ def load_complete_manifest(
     output_root: Path,
     final_stem_override: str | None,
     expected_chapters: Sequence[tuple[str, str]],
+    expected_settings: dict | None = None,
 ) -> dict | None:
     try:
         value = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -112,47 +118,41 @@ def load_complete_manifest(
         return None
     if not isinstance(value, dict):
         return None
+    if expected_settings and any(value.get(key) != setting for key, setting in expected_settings.items()):
+        return None
     parts = value.get("parts")
     chunks = value.get("chunks")
     if not isinstance(parts, list) or not parts or not isinstance(chunks, list) or not chunks:
         return None
     if value.get("chapter_count") != len(expected_chapters) or value.get("chunk_count") != len(chunks):
         return None
-    actual_chapter_runs: list[tuple[str, str]] = []
+    expected = [(i, title, " ".join(text.split()))
+                for i, (title, text) in enumerate(expected_chapters, 1) if text.strip()]
+    runs = []
     for index, chunk in enumerate(chunks, start=1):
         if not isinstance(chunk, dict) or chunk.get("index") != index:
             return None
-        chapter = chunk.get("chapter")
-        text = chunk.get("text")
-        if not isinstance(chapter, str) or not isinstance(text, str) or chunk.get("chars") != len(text):
+        chapter, text = chunk.get("chapter"), chunk.get("text")
+        if not isinstance(text, str) or chunk.get("chars") != len(text) or not text.strip():
             return None
-        normalized_text = re.sub(r"\s+", " ", text).strip()
-        if not normalized_text:
+        chapter_id = chunk.get("chapter_index")
+        if "chapter_index" in chunk and type(chapter_id) is not int:
             return None
-        if actual_chapter_runs and actual_chapter_runs[-1][0] == chapter:
-            previous_title, previous_text = actual_chapter_runs[-1]
-            separator = "" if chunk.get("continues_word") is True else " "
-            actual_chapter_runs[-1] = (previous_title, previous_text + separator + normalized_text)
-        elif chunk.get("continues_word"):
-            return None
-        else:
-            actual_chapter_runs.append((chapter, normalized_text))
-
-    expected_chapter_runs: list[tuple[str, str]] = []
-    for chapter, text in expected_chapters:
-        normalized_text = re.sub(r"\s+", " ", text).strip()
-        if not normalized_text:
-            continue
-        if expected_chapter_runs and expected_chapter_runs[-1][0] == chapter:
-            previous_title, previous_text = expected_chapter_runs[-1]
-            expected_chapter_runs[-1] = (previous_title, f"{previous_text} {normalized_text}")
-        else:
-            expected_chapter_runs.append((chapter, normalized_text))
-    if actual_chapter_runs != expected_chapter_runs:
+        if not runs or runs[-1][:2] != (chapter_id, chapter):
+            if chunk.get("continues_word"):
+                return None
+            runs.append((chapter_id, chapter, []))
+        elif not chunk.get("continues_word"):
+            runs[-1][2].append(" ")
+        runs[-1][2].append(" ".join(text.split()))
+    if len(runs) != len(expected):
         return None
+    for (idx, title, pieces), (number, name, content) in zip(runs, expected):
+        if idx not in (None, number) or title != name or "".join(pieces) != content:
+            return None
 
     expected_start_chunk = 1
-    previous_part: dict | None = None
+    counters = {}
     for part in parts:
         if not isinstance(part, dict):
             return None
@@ -170,46 +170,33 @@ def load_complete_manifest(
             or (group is not None and not isinstance(group, str))
         ):
             return None
-        expected_part_number = 1
-        if previous_part is not None and previous_part.get("group") == group:
-            expected_part_number = previous_part["part"] + 1
+        expected_part_number = counters.get(group, 0) + 1
         if part_number != expected_part_number:
             return None
         expected_start_chunk = end_chunk + 1
-        previous_part = part
+        counters[group] = part_number
     if expected_start_chunk != len(chunks) + 1:
         return None
 
-    owned = {
-        path.resolve(strict=False)
-        for path in list_render_artifacts(
-            base_output_dir=base_output_dir,
-            output_root=output_root,
-            final_stem_override=final_stem_override,
-        )
-    }
     seen_artifacts: set[Path] = set()
     try:
         for part in parts:
-            for key in ("mp3_path", "wav_path"):
-                raw_path = part.get(key)
-                if raw_path is None and key == "wav_path":
+            for kind in ("mp3", "wav"):
+                raw = part.get(kind + "_path")
+                if raw is None and kind == "wav" and value.get("mp3_only", True):
                     continue
-                if not isinstance(raw_path, str) or not raw_path:
+                path = owned_path(base_output_dir, output_root, final_stem_override, kind, raw)
+                if path is None or path in seen_artifacts or not valid_audio(path, kind, part):
                     return None
-                path = Path(raw_path)
-                candidate = path if path.is_absolute() else base_output_dir / path
-                resolved = candidate.resolve(strict=False)
-                if (
-                    resolved in seen_artifacts
-                    or resolved not in owned
-                    or not candidate.is_file()
-                    or candidate.stat().st_size == 0
-                ):
-                    return None
-                seen_artifacts.add(resolved)
-    except OSError:
+                seen_artifacts.add(path)
+    except (OSError, ValueError, RuntimeError):
         return None
+    if value.get("keep_chunks"):
+        stem = output_root / final_stem_override if final_stem_override else output_root
+        directory = stem.with_name(stem.name + "-chunks")
+        if directory.is_symlink() or any(not (directory / f"{i:04d}.wav").is_file()
+                                         for i in range(1, len(chunks) + 1)):
+            return None
     return value
 
 
@@ -260,24 +247,16 @@ def reset_render_artifacts(
     if include_manifest:
         files.append(manifest_path)
 
-    wav_root, mp3_root = _artifact_roots(base_output_dir, output_root)
-    directories: list[Path] = [chunk_dir]
-    if final_stem_override is None:
-        directories.extend((wav_root, mp3_root))
-    else:
-        files.extend(
-            list_render_artifacts(
-                base_output_dir=base_output_dir,
-                output_root=output_root,
-                final_stem_override=final_stem_override,
-            )
-        )
-
-    return remove_exact_artifacts(
-        files=files,
-        directories=directories,
-        allowed_root=base_output_dir,
-    )
+    files.extend(list_render_artifacts(base_output_dir=base_output_dir, output_root=output_root,
+                                       final_stem_override=final_stem_override))
+    if not final_stem_override:
+        files.append(pending_inventory(output_root))
+    if chunk_dir.is_dir() and not chunk_dir.is_symlink():
+        files.extend(p for p in chunk_dir.iterdir() if re.fullmatch(r"\d{4,}\.wav", p.name) and p.is_file())
+    removed = remove_exact_artifacts(files=files, allowed_root=base_output_dir)
+    if chunk_dir.is_dir() and not chunk_dir.is_symlink() and not any(chunk_dir.iterdir()):
+        chunk_dir.rmdir()
+    return removed
 
 
 def prepare_render_artifacts(

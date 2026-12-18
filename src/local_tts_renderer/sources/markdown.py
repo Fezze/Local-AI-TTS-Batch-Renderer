@@ -16,15 +16,30 @@ def can_load(path: Path) -> bool:
     return path.suffix.lower() in SUPPORTED_SUFFIXES
 
 
+def _prose(text: str) -> str:
+    lines = strip_front_matter(text).splitlines()
+    result = []
+    fence = None
+    for line in lines:
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
+                fence = None
+            continue
+        match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if match:
+            fence = match[1]
+            result.append("")
+        else:
+            result.append(line)
+    return "\n".join(result)
+
+
 def clean_markdown(text: str) -> str:
-    text = text.replace("\r\n", "\n")
-    text = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", text, flags=re.DOTALL)
-    text = re.sub(r"```.*?```", "\n", text, flags=re.DOTALL)
-    text = re.sub(r"~~~.*?~~~", "\n", text, flags=re.DOTALL)
+    text = _prose(text)
     text = re.sub(r"`([^`]+)`", r"\1", text)
     text = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"<!--.*?-->|</?[a-zA-Z][\w:-]*(?:\s+[^<>]*)?/?>", " ", text)
     cleaned_lines: list[str] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -34,7 +49,7 @@ def clean_markdown(text: str) -> str:
         line = re.sub(r"^#{1,6}\s*", "", line)
         line = re.sub(r"^>\s*", "", line)
         line = re.sub(r"^\s*[-*+]\s+", "", line)
-        line = re.sub(r"^\s*\d+\.\s+", "", line)
+        line = re.sub(r"^\s*\d{1,3}\.\s+", "", line)
         if re.fullmatch(r"[-|:\s]+", line):
             continue
         line = line.replace("|", " ")
@@ -49,7 +64,9 @@ def clean_markdown(text: str) -> str:
 
 
 def strip_front_matter(text: str) -> str:
-    return re.sub(r"\A---\s*\n.*?\n---\s*\n", "", text, flags=re.DOTALL)
+    text = text.lstrip("\ufeff").replace("\r\n", "\n")
+    return re.sub(r"\A---[ \t]*\n.*?^(?:---|\.\.\.)[ \t]*(?:\n|\Z)", "", text,
+                  count=1, flags=re.DOTALL | re.MULTILINE)
 
 
 def _split_text_by_limit(text: str, max_length: int) -> list[str]:
@@ -60,13 +77,9 @@ def _split_text_by_limit(text: str, max_length: int) -> list[str]:
     while start < len(text):
         end = min(len(text), start + max_length)
         if end < len(text):
-            split_at = text.rfind("\n\n", start, end)
-            if split_at == -1 or split_at <= start:
-                split_at = text.rfind(" ", start, end)
-            if split_at == -1 or split_at <= start:
-                split_at = end
-            else:
-                split_at += 2 if text[split_at:split_at + 2] == "\n\n" else 1
+            split_at = text.rfind("\n\n", start, end + 2)
+            if split_at <= start:
+                split_at = next((i for i in range(end, start, -1) if text[i].isspace()), end)
             end = split_at
         chunk = text[start:end].strip()
         if chunk:
@@ -114,7 +127,7 @@ def split_markdown_chapters(
                 for index, part in enumerate(_split_text_by_limit(cleaned, max_chapter_chars), start=1)
             ]
         return [SourceChapter(title=fallback_title, text=cleaned)]
-    lines = text.replace("\r\n", "\n").splitlines()
+    lines = _prose(text).splitlines()
     selected_heading_level = _resolve_chapter_heading_level(lines, chapter_heading_level)
     chapters: list[SourceChapter] = []
     current_title: str | None = None
@@ -149,7 +162,7 @@ def split_markdown_chapters(
 
 def load(path: Path, options: SourceLoadOptions | None = None) -> SourceDocument:
     options = options or SourceLoadOptions()
-    raw_text = path.read_text(encoding="utf-8")
+    raw_text = path.read_text(encoding="utf-8-sig")
     chapters = split_markdown_chapters(
         raw_text,
         fallback_title=path.stem,

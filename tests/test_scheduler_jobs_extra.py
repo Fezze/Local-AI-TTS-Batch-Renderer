@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from audio_samples import write_sample_mp3
 
 from local_tts_renderer import scheduler_completion as sc
 from local_tts_renderer import scheduler_jobs as sj
@@ -53,7 +54,7 @@ def test_is_job_complete_and_cpu_budget() -> None:
     try:
         mp3 = tmp / "mp3" / "book" / "01-Neutral.mp3"
         mp3.parent.mkdir(parents=True)
-        mp3.write_bytes(b"\x01")
+        write_sample_mp3(mp3)
         manifest = tmp / "book" / "01-Neutral.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(
@@ -149,7 +150,7 @@ def test_is_job_complete_falls_back_to_valid_full_source_manifest() -> None:
         )
         mp3 = tmp / "mp3" / "book" / "book.mp3"
         mp3.parent.mkdir(parents=True)
-        mp3.write_bytes(b"audio")
+        write_sample_mp3(mp3)
         full_manifest = tmp / "book.json"
         full_manifest.write_text(
             json.dumps(

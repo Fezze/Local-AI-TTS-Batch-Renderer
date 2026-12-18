@@ -10,7 +10,17 @@ from .scheduler_types import ChapterJob
 from .sources import SourceChapter
 
 
-CompletionCache = dict[tuple[Path, Path, str | None, tuple[tuple[str, str], ...]], bool]
+class CompletionCache(dict):
+    """Scope the index and manifest decisions to a single immutable document and configuration."""
+    def __init__(self, chapters, settings):
+        super().__init__()
+        self.settings = settings
+        self.document = []
+        self.groups = {}
+        for chapter in chapters:
+            item = chapter.title, chapter.text
+            self.document.append(item)
+            self.groups.setdefault(chapter.group, []).append(item)
 
 
 def is_job_complete(
@@ -22,17 +32,20 @@ def is_job_complete(
 ) -> bool:
     primary_output_root = output_dir / job.output_subdir
     source_output_root = output_dir / slugify(job.source_path.stem)
-    candidate_manifests: list[tuple[Path, Path, str | None, Sequence[SourceChapter]]] = [
-        (manifest_path_for(primary_output_root / job.output_name), primary_output_root, job.output_name, [expected_chapter]),
-        (manifest_path_for(source_output_root), source_output_root, None, expected_document_chapters),
-    ]
-    group_manifest_path = manifest_path_for(primary_output_root)
-    if group_manifest_path not in {candidate[0] for candidate in candidate_manifests}:
-        group_chapters = [chapter for chapter in expected_document_chapters if chapter.group == expected_chapter.group]
-        candidate_manifests.insert(1, (group_manifest_path, primary_output_root, None, group_chapters))
-
-    for manifest_path, output_root, final_stem_override, expected_chapters in candidate_manifests:
-        key = (manifest_path, output_root, final_stem_override, tuple((chapter.title, chapter.text) for chapter in expected_chapters))
+    indexed = isinstance(completion_cache, CompletionCache)
+    if indexed:
+        document = completion_cache.document
+        group = completion_cache.groups.get(expected_chapter.group, [])
+    else:
+        document = tuple((c.title, c.text) for c in expected_document_chapters)
+        group = tuple((c.title, c.text) for c in expected_document_chapters if c.group == expected_chapter.group)
+    single = ((expected_chapter.title, expected_chapter.text),)
+    candidates = [(manifest_path_for(primary_output_root / job.output_name), primary_output_root, job.output_name, single)]
+    if primary_output_root != source_output_root:
+        candidates.append((manifest_path_for(primary_output_root), primary_output_root, None, group))
+    candidates.append((manifest_path_for(source_output_root), source_output_root, None, document))
+    for manifest_path, output_root, final_stem_override, chapters in candidates:
+        key = (manifest_path, id(chapters) if indexed and not final_stem_override else chapters)
         if completion_cache is not None and key in completion_cache:
             if completion_cache[key]:
                 return True
@@ -45,7 +58,8 @@ def is_job_complete(
                     base_output_dir=output_dir,
                     output_root=output_root,
                     final_stem_override=final_stem_override,
-                    expected_chapters=list(key[-1]),
+                    expected_chapters=chapters,
+                    expected_settings=completion_cache.settings if indexed else None,
                 ) is not None
             except OSError:
                 pass

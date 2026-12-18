@@ -6,13 +6,13 @@ import threading
 import time
 from pathlib import Path
 
+from .render_guard import validate_settings
 from .scheduler_args import expand_inputs, parse_args
 from .input_paths import validate_source_outputs
 from .providers import build_worker_provider_list, parse_provider_priority, probe_available_providers
 from .scheduler_jobs import (
     build_jobs,
     prepare_worker_temp_dirs,
-    reset_job_for_fresh_run,
 )
 from .scheduler_logging import append_runner_log, debug_log, timestamp
 from .scheduler_process import (
@@ -36,6 +36,7 @@ def main() -> int:
         return 2
     try:
         validate_source_outputs(inputs)
+        validate_settings(**dict(vars(args), max_phoneme_chars=getattr(args, "max_phoneme_chars", 0)))
     except ValueError as exc:
         print(str(exc))
         return 2
@@ -68,6 +69,8 @@ def main() -> int:
             job_max_chars=getattr(args, "job_max_chars", None),
             max_part_minutes=args.max_part_minutes, speed=args.speed, silence_ms=args.silence_ms,
             max_chars=args.max_chars,
+            render_settings=dict(voice=args.voice, trim_mode=args.trim_mode, mp3_only=args.mp3_only,
+                                 keep_chunks=args.keep_chunks, max_phoneme_chars=getattr(args, "max_phoneme_chars", 0)),
             max_phoneme_chars=getattr(args, "max_phoneme_chars", 0),
         )
     except ValueError as exc:
@@ -79,9 +82,6 @@ def main() -> int:
             return 0
         print("No chapter jobs found.")
         return 2
-    if args.fresh:
-        for job in chapter_jobs:
-            reset_job_for_fresh_run(output_dir, job)
     print(f"[batch:plan] chapter_jobs={len(chapter_jobs)} skipped_completed={len(skipped_jobs)}", flush=True)
 
     runtime = prepare_scheduler_runtime(args, inputs, output_dir)

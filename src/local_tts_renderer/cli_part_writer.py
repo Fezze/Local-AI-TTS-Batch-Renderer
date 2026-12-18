@@ -15,6 +15,8 @@ from .cli_audio_utils import (
     safe_remove_path,
     write_mp3_tags,
 )
+from .atomic_io import write_json_atomic
+from .audio_integrity import digest_file, validate_samples
 from .cli_models import AudioMetadata
 from .document_helpers import get_group_leaf_title, sanitize_filename_component
 
@@ -32,6 +34,7 @@ class OutputPartWriter:
         audio_metadata: AudioMetadata | None = None,
         mp3_only: bool = False,
         final_stem_override: str | None = None,
+        inventory: Path | None = None,
     ):
         self.part_index = part_index
         self.sample_rate = sample_rate
@@ -55,23 +58,28 @@ class OutputPartWriter:
             final_stem_override,
         )
 
+        self.chapter_titles: list[str] = []
+        self.inventory = inventory
+        for path in (self.wav_path, self.mp3_path):
+            if path.is_symlink() or path.resolve() != base_output_dir.resolve() / path.relative_to(base_output_dir):
+                raise ValueError(f"Unsafe audio path: {path}")
         if not force and (self.wav_path.exists() or self.mp3_path.exists()):
             raise FileExistsError(f"Output already exists for {self.wav_path.stem}. Use --force to overwrite.")
 
+        self._record_pending((self.wav_path, self.mp3_path))
         if not self.mp3_only:
             self.wav_path.parent.mkdir(parents=True, exist_ok=True)
         self.mp3_path.parent.mkdir(parents=True, exist_ok=True)
         self.wav_file = None if self.mp3_only else sf.SoundFile(
             str(self.wav_path),
-            mode="w",
+            mode="w" if force else "x",
             samplerate=sample_rate,
             channels=1,
             subtype="PCM_16",
         )
         self.encoder = build_mp3_encoder(sample_rate=sample_rate, bitrate_kbps=192, channels=1)
-        self.mp3_handle = self.mp3_path.open("wb")
+        self.mp3_handle = self.mp3_path.open("wb" if force else "xb")
         self.closed = False
-        self.chapter_titles: list[str] = []
         self.start_chunk: int | None = None
         self.end_chunk: int | None = None
         self.samples_written = 0
@@ -81,14 +89,23 @@ class OutputPartWriter:
                     "part_open": True,
                     "part": self.part_index,
                     "group": self.group_name,
-                    "mp3_path": str(self.mp3_path),
+                    "mp3_path": str(self.mp3_path.absolute()),
                 }
             ),
             flush=True,
         )
 
+    def _record_pending(self, *pairs):
+        if self.inventory:
+            write_json_atomic(self.inventory, {"pending": [
+                {"part": self.part_index, "chapter_titles": self.chapter_titles,
+                 "group": self.group_name, "mp3_path": str(mp3.absolute()),
+                 "wav_path": None if self.mp3_only else str(wav.absolute())}
+                for wav, mp3 in pairs
+            ]})
+
     def write_audio(self, audio: np.ndarray) -> None:
-        mono_audio = np.asarray(audio, dtype=np.float32)
+        mono_audio = validate_samples(audio, self.sample_rate)
         if self.wav_file is not None:
             self.wav_file.write(mono_audio)
         pcm = (np.clip(mono_audio, -1.0, 1.0) * 32767.0).astype(np.int16)
@@ -119,11 +136,12 @@ class OutputPartWriter:
                 moves.append((self.wav_path, final_wav_path))
             if self.mp3_path != final_mp3_path:
                 moves.append((self.mp3_path, final_mp3_path))
-            collisions = [destination for _, destination in moves if destination.exists()]
+            collisions = [destination for _, destination in moves if destination.exists() or destination.is_symlink()]
             if collisions and not self.force:
                 raise FileExistsError(
                     f"Output already exists: {collisions[0]}. Use --force to overwrite."
                 )
+            self._record_pending((self.wav_path, self.mp3_path), (final_wav_path, final_mp3_path))
             for source, destination in moves:
                 if destination.exists():
                     if not safe_remove_path(destination) and destination.exists():
@@ -137,8 +155,10 @@ class OutputPartWriter:
                 write_mp3_tags(self.mp3_path, final_title, track_number, self.audio_metadata, album_title=album_title)
         part_payload = {
             "part": self.part_index,
-            "wav_path": None if self.mp3_only else str(self.wav_path),
-            "mp3_path": str(self.mp3_path),
+            "mp3_sha256": digest_file(self.mp3_path),
+            "wav_sha256": None if self.mp3_only else digest_file(self.wav_path),
+            "wav_path": None if self.mp3_only else str(self.wav_path.absolute()),
+            "mp3_path": str(self.mp3_path.absolute()),
             "duration_seconds": self.samples_written / self.sample_rate,
             "group": self.group_name,
             "chapter_titles": self.chapter_titles,
@@ -154,7 +174,7 @@ class OutputPartWriter:
                     "start_chunk": self.start_chunk,
                     "end_chunk": self.end_chunk,
                     "duration_seconds": part_payload["duration_seconds"],
-                    "mp3_path": str(self.mp3_path),
+                    "mp3_path": str(self.mp3_path.absolute()),
                 }
             ),
             flush=True,

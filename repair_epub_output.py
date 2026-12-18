@@ -3,18 +3,19 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
+import tempfile
+import unicodedata
+from collections import Counter, defaultdict
 from pathlib import Path
 
 
 def normalize_title(value: str) -> str:
-    value = value.replace("’", "'").replace("“", '"').replace("”", '"')
-    value = re.sub(r"^\d+\s*[-.]\s*", "", value)
-    value = re.sub(r"^(chapter|part|epilogue|prologue)\s+\w+\s*[-:]\s*", "", value, flags=re.IGNORECASE)
-    value = re.sub(r"^(chapter|part|epilogue|prologue)\s+\w+\s+", "", value, flags=re.IGNORECASE)
-    value = re.sub(r"^(title page|table of contents|maps|cover|dedication|copyright|acknowledgements|about the author|also by the author|about the publisher|continue the adventure)\s*[-:]\s*", "", value, flags=re.IGNORECASE)
-    value = re.sub(r"[^a-z0-9]+", "", value.lower())
-    return value
+    value = unicodedata.normalize("NFC", value).casefold()
+    return " ".join(re.findall(r"[^\W_]+", value))
+
+
+def filename_title(path: Path) -> str:
+    return re.sub(r"^\d+(?:-\d+)*\s*-\s*", "", path.stem)
 
 
 def load_json(path: Path) -> dict:
@@ -23,7 +24,7 @@ def load_json(path: Path) -> dict:
 
 def iter_root_audio(root_dir: Path) -> list[Path]:
     return sorted(
-        [path for path in root_dir.glob("*.mp3") if path.is_file()],
+        [path for path in root_dir.glob("*.mp3") if not path.is_symlink() and path.is_file()],
         key=lambda path: path.name.lower(),
     )
 
@@ -33,7 +34,7 @@ def iter_tree_audio(root_dir: Path) -> list[Path]:
         [
             path
             for path in root_dir.rglob("*.mp3")
-            if path.is_file() and path.parent != root_dir
+            if not path.is_symlink() and path.is_file() and path.parent != root_dir
         ],
         key=lambda path: str(path.relative_to(root_dir)).lower(),
     )
@@ -42,7 +43,7 @@ def iter_tree_audio(root_dir: Path) -> list[Path]:
 def build_tree_index(tree_audio: list[Path], root_dir: Path) -> list[tuple[Path, str]]:
     indexed: list[tuple[Path, str]] = []
     for path in tree_audio:
-        indexed.append((path, normalize_title(path.stem)))
+        indexed.append((path, normalize_title(filename_title(path))))
     return indexed
 
 
@@ -51,30 +52,70 @@ def choose_target(root_title: str, tree_index: list[tuple[Path, str]], used: set
     if not normalized:
         return None
 
-    exact_matches = [path for path, title in tree_index if path not in used and title == normalized]
-    if exact_matches:
-        return exact_matches[0]
-
-    contains_matches = [path for path, title in tree_index if path not in used and normalized in title]
-    if contains_matches:
-        return contains_matches[0]
-
-    return None
+    matches = [path for path, title in tree_index if title == normalized]
+    return matches[0] if len(matches) == 1 and matches[0] not in used else None
 
 
-def safe_move_replace(src: Path, dst: Path, quarantine_root: Path) -> None:
+def manifest_titles(root: Path):
+    base = root.parent.parent
+    book = base / root.name
+    titles = defaultdict(set)
+    for manifest in [book.with_name(book.name + ".json"), *book.rglob("*.json")]:
+        if not manifest.is_file() or manifest.is_symlink():
+            continue
+        try:
+            payload = load_json(manifest)
+        except (ValueError, OSError):
+            continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("parts"), list):
+            continue
+        for part in payload["parts"]:
+            if not isinstance(part, dict) or not isinstance(part.get("mp3_path"), str):
+                continue
+            path = base / part["mp3_path"]
+            if not path.is_relative_to(root) or ".." in path.parts or path.suffix.lower() != ".mp3":
+                continue
+            names = part.get("chapter_titles")
+            if isinstance(names, list) and all(isinstance(name, str) for name in names):
+                titles[path].update(names)
+    return {path: next(iter(values)) if len(values) == 1 else "" for path, values in titles.items()}
+
+
+def safe_move_replace(src: Path, dst: Path, quarantine_root: Path) -> Path | None:
+    if src == dst or not src.is_file() or src.is_symlink() or dst.is_symlink():
+        raise ValueError(f"Unsafe move: {src} -> {dst}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    quarantine_root.mkdir(parents=True, exist_ok=True)
-
+    backup = None
     if dst.exists():
-        relative = dst.relative_to(dst.anchor)
-        quarantine_target = quarantine_root / relative.as_posix().replace("/", "__")
-        quarantine_target.parent.mkdir(parents=True, exist_ok=True)
-        if quarantine_target.exists():
-            quarantine_target.unlink()
-        dst.replace(quarantine_target)
+        if not dst.is_file():
+            raise ValueError(f"Invalid destination: {dst}")
+        quarantine_root.mkdir(parents=True, exist_ok=True)
+        run = Path(tempfile.mkdtemp(dir=quarantine_root, prefix="repair-"))
+        relative = dst.relative_to(src.parent) if dst.is_relative_to(src.parent) else Path(dst.name)
+        backup = run / relative
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        dst.replace(backup)
+    try:
+        src.replace(dst)
+    except BaseException:
+        if backup is not None:
+            backup.replace(dst)
+        raise
+    return backup
 
-    src.replace(dst)
+
+def apply_moves(mappings, quarantine_dir):
+    completed = []
+    try:
+        for source, target in mappings:
+            backup = safe_move_replace(source, target, quarantine_dir)
+            completed.append((source, target, backup))
+    except BaseException:
+        for source, target, backup in reversed(completed):
+            target.replace(source)
+            if backup is not None:
+                backup.replace(target)
+        raise
 
 
 def main() -> int:
@@ -91,29 +132,14 @@ def main() -> int:
     quarantine_dir = Path(args.quarantine_dir).resolve() if args.quarantine_dir else source_dir.parent.parent / "_quarantine" / source_dir.name
     root_audio = iter_root_audio(source_dir)
     tree_audio = iter_tree_audio(source_dir)
-    tree_index = build_tree_index(tree_audio, source_dir)
-    used_targets: set[Path] = set()
-    mappings: list[tuple[Path, Path]] = []
-    unmatched: list[Path] = []
-
-    for root_file in root_audio:
-        source_json = root_file.with_suffix(".json")
-        title = root_file.stem
-        if source_json.exists():
-            try:
-                manifest = load_json(source_json)
-                chapter_titles = manifest.get("parts", [{}])[0].get("chapter_titles") or []
-                if chapter_titles:
-                    title = chapter_titles[0]
-            except Exception:
-                pass
-
-        target = choose_target(title, tree_index, used_targets)
-        if target is None:
-            unmatched.append(root_file)
-            continue
-        used_targets.add(target)
-        mappings.append((root_file, target))
+    if quarantine_dir.is_relative_to(source_dir):
+        raise ValueError("Keep the quarantine outside the audio tree")
+    titles = manifest_titles(source_dir)
+    tree_index = [(path, normalize_title(titles.get(path, filename_title(path)))) for path in tree_audio]
+    proposals = [(src, choose_target(titles.get(src, filename_title(src)), tree_index, set())) for src in root_audio]
+    counts = Counter(target for _, target in proposals)
+    mappings = [(src, target) for src, target in proposals if target and counts[target] == 1]
+    unmatched = [src for src, target in proposals if not target or counts[target] != 1]
 
     print(json.dumps({
         "source_dir": str(source_dir),
@@ -124,17 +150,16 @@ def main() -> int:
         "apply": args.apply,
     }, ensure_ascii=False))
 
-    for root_file, target in mappings[:10]:
+    for root_file, target in mappings:
         print(json.dumps({"root": root_file.name, "target": str(target.relative_to(source_dir))}, ensure_ascii=False))
 
     if unmatched:
-        print(json.dumps({"unmatched_preview": [path.name for path in unmatched[:10]]}, ensure_ascii=False))
+        print(json.dumps({"unmatched_files": [path.name for path in unmatched]}, ensure_ascii=False))
 
     if not args.apply:
         return 0
 
-    for root_file, target in mappings:
-        safe_move_replace(root_file, target, quarantine_dir)
+    apply_moves(mappings, quarantine_dir)
 
     return 0
 

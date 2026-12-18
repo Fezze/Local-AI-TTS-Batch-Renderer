@@ -7,7 +7,8 @@ import time
 from pathlib import Path
 
 from .cli_audio_utils import create_audio_with_retry, write_mp3_from_wav
-from .cli_cache import load_chapters_from_cache
+from .worker_snapshot import SnapshotReader
+from .render_guard import validate_output_names, validate_settings
 from .work_planning import select_chapter_text
 from .input_paths import expand_pattern, validate_source_outputs
 from .cli_models import PartialRunComplete
@@ -32,7 +33,6 @@ from .document_helpers import (
 )
 from .providers import parse_provider_priority
 from .sources import MarkdownIngestOptions, SourceDocument, SourceLoadOptions, load_source
-from .sources.model import SourceChapter
 
 
 def _interrupt_on_termination(_signum: int, _frame: object) -> None:
@@ -177,19 +177,24 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
             print(f"Missing input: {path}", file=sys.stderr)
         return 2
 
+    readable = False
     if args.list_chapters:
         for source_path in inputs:
             document = _load_document_for_source(source_path, md_single_chapter, max_chapter_chars, md_chapter_heading_level)
             chapters = [chapter for chapter in document.chapters if chapter.text and chapter.text.strip()]
+            if not chapters:
+                continue
+            readable = True
             if document.navigation:
-                print(f"Source: {source_path}")
+                print("Table of contents")
                 print_toc_tree(document.navigation)
-            else:
-                print_chapter_summary(source_path, chapters)
-            print_output_structure_preview(source_path, chapters)
-        return 0
+            print_chapter_summary(source_path, chapters)
+            print_output_structure_preview(source_path, chapters, document.navigation, args.output_dir)
+        return 0 if readable else 2
 
     try:
+        validate_output_names(args.output_subdir, args.output_name)
+        validate_settings(**dict(vars(args), max_phoneme_chars=max_phoneme_chars))
         validate_source_outputs(inputs, args.output_subdir)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -203,31 +208,34 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
         f"trim_mode={args.trim_mode} mp3_only={args.mp3_only} force={args.force}",
         flush=True,
     )
-    kokoro, model_identity = runtime if runtime is not None else initialize_session(args, output_dir)
-    check_termination()
 
     for source_path in inputs:
         prepared_at = time.monotonic()
-        document = source_document or _load_document_for_source(source_path, md_single_chapter, max_chapter_chars, md_chapter_heading_level)
         if source_document is not None:
-            chapters = document.chapters
-        elif args.chapter_cache and args.chapter_index is not None:
-            cache_path = Path(args.chapter_cache).resolve()
-            if cache_path.exists():
-                chapters = load_chapters_from_cache(cache_path)
-                debug_trace(f"load_chapters:cache_done path={cache_path} chapters={len(chapters)}")
-            else:
-                chapters = document.chapters
+            document = source_document
+        elif args.chapter_cache:
+            try:
+                document = SnapshotReader().load(args.chapter_cache, source_path,
+                    markdown=(md_single_chapter, max_chapter_chars, md_chapter_heading_level))
+            except (OSError, ValueError) as exc:
+                print(f"Invalid chapter cache: {exc}", file=sys.stderr)
+                return 2
         else:
-            chapters = document.chapters
+            document = _load_document_for_source(source_path, md_single_chapter, max_chapter_chars, md_chapter_heading_level)
+        chapters = document.chapters
         chapters = [chapter for chapter in chapters if chapter.text and chapter.text.strip()]
         if not chapters:
             print(f"Skipped {source_path}: no readable chapters after cleaning.", file=sys.stderr)
             continue
 
+        readable = True
         if chapters is not document.chapters:
             document = SourceDocument(path=document.path, metadata=document.metadata, chapters=chapters, navigation=document.navigation)
         print(json.dumps({"event": "document_metrics", "preparation_seconds": time.monotonic() - prepared_at}), flush=True)
+        if runtime is None:
+            runtime = initialize_session(args, output_dir)
+        kokoro, model_identity = runtime
+        check_termination()
         audio_metadata = _audio_metadata_from_source(document)
 
         output_root_base = output_dir / slugify(source_path.stem)
@@ -254,11 +262,10 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
                 chapter_subdir = Path(slugify(source_path.stem))
 
             chapter_output_root = output_dir / chapter_subdir
-            chapter_for_render = SourceChapter(title=chapter_title, text=original_chapter.text, group=None)
             try:
                 manifest = render_audio(
                     kokoro=kokoro,
-                    chapters=[chapter_for_render],
+                    chapters=[original_chapter],
                     base_output_dir=output_dir,
                     output_root=chapter_output_root,
                     group_dir_map={},
@@ -313,4 +320,4 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
         except PartialRunComplete:
             return 75
         print(json.dumps({"source": str(source_path), "output_parts": manifest["parts"], "chunks": manifest["chunk_count"], "voice": manifest["voice"]}), flush=True)
-    return 0
+    return 0 if readable else 2

@@ -28,9 +28,9 @@ def check_paths(output_dir: Path, model_dir: Path) -> tuple[bool, list[str]]:
     ok = True
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
-        probe = output_dir / ".doctor-write-test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
+        with tempfile.NamedTemporaryFile(dir=output_dir, prefix=".doctor-") as probe:
+            probe.write(b"ok")
+            probe.flush()
         messages.append(f"output_writable={output_dir}")
     except Exception as exc:
         ok = False
@@ -80,9 +80,9 @@ def check_onnx(provider_order: str | None) -> tuple[bool, list[str]]:
 def check_temp_dir() -> tuple[bool, str]:
     try:
         base = Path(tempfile.gettempdir())
-        probe = base / "local-tts-doctor-probe.tmp"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
+        with tempfile.NamedTemporaryFile(dir=base, prefix=".doctor-") as probe:
+            probe.write(b"ok")
+            probe.flush()
         return True, f"temp_writable={base}"
     except Exception as exc:
         return False, f"temp_not_writable={base} error={exc!r}"

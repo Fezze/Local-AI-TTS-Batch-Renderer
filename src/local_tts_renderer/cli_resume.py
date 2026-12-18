@@ -8,7 +8,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
+from .artifact_paths import owned_path
 from .atomic_io import atomic_write_text
+from .audio_integrity import valid_audio
 
 
 RESUME_SCHEMA_VERSION = 2
@@ -166,7 +168,7 @@ def _validate_output_parts(parts: object, checkpoint_path: Path, validate_artifa
             raise _checkpoint_error(checkpoint_path, f"output part {index + 1} has an invalid end chunk.")
         if part.get("group") is not None and not isinstance(part.get("group"), str):
             raise _checkpoint_error(checkpoint_path, f"output part {index + 1} has an invalid group.")
-        for value in (mp3_path, wav_path):
+        for kind, value in (("mp3", mp3_path), ("wav", wav_path)):
             if value is None:
                 continue
             artifact = Path(value)
@@ -186,8 +188,8 @@ def _validate_output_parts(parts: object, checkpoint_path: Path, validate_artifa
                 )
             seen_artifacts.add(artifact_identity)
             if validate_artifacts:
-                if not artifact.is_file() or artifact.stat().st_size == 0:
-                    raise _checkpoint_error(checkpoint_path, f"committed output artifact is missing or empty: {artifact}.")
+                if not valid_audio(artifact, kind, part):
+                    raise _checkpoint_error(checkpoint_path, f"committed output artifact is missing or empty, corrupt or has the wrong format: {artifact}.")
     return parts
 
 
@@ -245,22 +247,18 @@ def validate_resume_state(
     if completed_chunks > 0 and not parts:
         raise _checkpoint_error(checkpoint_path, "completed chunks have no committed output parts.")
     expected_start_chunk = 1
-    previous_part: dict | None = None
+    counters = {}
     for index, part in enumerate(parts, start=1):
         if part["start_chunk"] != expected_start_chunk:
             raise _checkpoint_error(checkpoint_path, f"output part {index} does not continue the committed chunk range.")
-        expected_part_number = 1
-        if previous_part is not None and previous_part.get("group") == part.get("group"):
-            expected_part_number = previous_part["part"] + 1
+        expected_part_number = counters.get(part.get("group"), 0) + 1
         if part["part"] != expected_part_number:
             raise _checkpoint_error(checkpoint_path, f"output part {index} has an inconsistent part number.")
         expected_start_chunk = part["end_chunk"] + 1
-        previous_part = part
+        counters[part.get("group")] = part["part"]
     if expected_start_chunk != completed_chunks + 1:
         raise _checkpoint_error(checkpoint_path, "committed output parts do not cover all completed chunks.")
-    expected_next_part = 1
-    if parts and parts[-1].get("group") == state.get("next_group"):
-        expected_next_part = parts[-1]["part"] + 1
+    expected_next_part = counters.get(state.get("next_group"), 0) + 1
     if state["next_part_index"] != expected_next_part:
         raise _checkpoint_error(checkpoint_path, "the next part index is inconsistent with committed output.")
     return state
@@ -288,7 +286,8 @@ def validate_resume_plan(
         zip(stored_chunks, planned_chunks[:completed_chunks], strict=True),
         start=1,
     ):
-        if any(stored.get(key) != expected.get(key) for key in manifest_keys):
+        keys = (*manifest_keys, "chapter_index") if "chapter_index" in stored else manifest_keys
+        if any(stored.get(key) != expected.get(key) for key in keys):
             raise _checkpoint_error(
                 checkpoint_path,
                 f"completed chunk {position} does not match the current render plan.",
@@ -371,6 +370,10 @@ def load_resume_state(
     expected_fingerprint: str,
     expected_render_max_chars: int,
     validate_artifacts: bool = True,
+    base_output_dir: Path | None = None,
+    output_root: Path | None = None,
+    stem: str | None = None,
+    require_wav: bool = False,
 ) -> dict | None:
     """Load v2 state; upgrade only a legacy checkpoint with no committed work."""
 
@@ -397,6 +400,19 @@ def load_resume_state(
         )
         save_resume_state(checkpoint_path, state)
 
+    if base_output_dir and isinstance(state.get("output_parts"), list):
+        for part in state["output_parts"]:
+            if not isinstance(part, dict):
+                continue
+            for kind in ("mp3", "wav"):
+                key = kind + "_path"
+                raw = part.get(key)
+                if raw is None and kind == "wav" and not require_wav:
+                    continue
+                if not isinstance(raw, str) or (output_root and not owned_path(
+                        base_output_dir, output_root, stem, kind, raw)):
+                    raise _checkpoint_error(checkpoint_path, f"invalid or not owned {kind} output path.")
+                part[key] = str((base_output_dir / raw).absolute())
     return validate_resume_state(
         state,
         checkpoint_path,

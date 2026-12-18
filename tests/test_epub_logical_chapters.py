@@ -106,7 +106,7 @@ def test_legacy_entities_and_adjacent_chapter_headings_survive_batch_import(tmp_
         ('Chapter One: Arrival', '01-Part'),
         ('Chapter Two: Departure', '01-Part'),
     ]
-    cached = json.loads(caches[source].read_text(encoding='utf-8'))
+    cached = json.loads(caches[source].read_text(encoding='utf-8'))['document']['chapters']
     assert [(c['title'], ' '.join(c['text'].split()), c['group']) for c in cached] == expected
 
 

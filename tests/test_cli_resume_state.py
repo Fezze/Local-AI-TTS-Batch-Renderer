@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from audio_samples import write_sample_mp3
 
 from local_tts_renderer import atomic_io, cli_render_cleanup, cli_resume
 from local_tts_renderer.cli_models import AudioMetadata
@@ -231,7 +232,7 @@ def test_loading_can_validate_committed_artifacts(tmp_path: Path) -> None:
             expected_render_max_chars=900,
         )
 
-    missing_mp3.write_bytes(b"audio")
+    write_sample_mp3(missing_mp3)
     assert cli_resume.load_resume_state(
         checkpoint,
         expected_fingerprint=fingerprint,
@@ -256,7 +257,7 @@ def test_inconsistent_progress_is_rejected(tmp_path: Path) -> None:
 def test_inconsistent_next_part_is_rejected(tmp_path: Path) -> None:
     checkpoint = tmp_path / "job.resume.json"
     mp3_path = tmp_path / "part.mp3"
-    mp3_path.write_bytes(b"audio")
+    write_sample_mp3(mp3_path)
     fingerprint = _fingerprint()
     payload = cli_resume.save_resume_state(
         checkpoint,
@@ -277,7 +278,7 @@ def test_inconsistent_next_part_is_rejected(tmp_path: Path) -> None:
 def test_duplicate_output_artifact_paths_are_rejected(tmp_path: Path) -> None:
     checkpoint = tmp_path / "job.resume.json"
     mp3_path = tmp_path / "part.mp3"
-    mp3_path.write_bytes(b"audio")
+    write_sample_mp3(mp3_path)
     fingerprint = _fingerprint()
     state = _progressed_state(mp3_path)
     state.update(
@@ -323,7 +324,7 @@ def test_complete_manifest_rejects_duplicate_artifact_paths(tmp_path: Path) -> N
     manifest_path = output_root / "04-Section Alpha.json"
     mp3_path = tmp_path / "mp3" / "book" / "04-01 - Section Alpha.mp3"
     mp3_path.parent.mkdir(parents=True)
-    mp3_path.write_bytes(b"audio")
+    write_sample_mp3(mp3_path)
     manifest_path.parent.mkdir(parents=True)
     manifest_path.write_text(
         json.dumps(

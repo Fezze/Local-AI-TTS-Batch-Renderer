@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .document_helpers import sanitize_filename_component, slugify, split_group_path
+from .document_helpers import sanitize_filename_component, slugify, build_output_layout
 from .sources.model import SourceChapter, SourceNavigationNode
 
 Chapter = SourceChapter
@@ -45,26 +45,14 @@ def print_toc_tree(nodes: list[TocNode], depth: int = 0) -> None:
             print_toc_tree(node.children, depth + 1)
 
 
-def print_output_structure_preview(source_path: Path, chapters: list[Chapter]) -> None:
-    output_root_name = slugify(source_path.stem)
-    source_groups = [chapter.group for chapter in chapters if chapter.group]
-    if source_groups:
-        print(f"out/{output_root_name}/")
-        group_paths = sorted({chapter.group for chapter in chapters if chapter.group})
-        grouped_titles: dict[str | None, list[str]] = {}
-        for chapter in chapters:
-            grouped_titles.setdefault(chapter.group, []).append(sanitize_filename_component(chapter.title))
-
-        for group in group_paths:
-            path_parts = split_group_path(group)
-            for depth in range(len(path_parts)):
-                indent = "  " * (depth + 1)
-                print(f"{indent}{path_parts[depth]}/")
-            file_indent = "  " * (len(path_parts) + 1)
-            for title_slug in grouped_titles.get(group, []):
-                print(f"{file_indent}{title_slug}")
-    else:
-        print(f"out/{output_root_name}/")
+def print_output_structure_preview(source_path: Path, chapters: list[Chapter], navigation=None, output_dir=None) -> None:
+    directories, positions = build_output_layout(chapters, navigation or [])
+    root = Path(output_dir or "out") / slugify(source_path.stem)
+    print(f"{root.as_posix()}/")
+    for index, chapter in enumerate(chapters, 1):
+        group = directories[chapter.group] if chapter.group else Path()
+        stem = f"{positions[index]:02d}-{sanitize_filename_component(chapter.title)}"
+        print(f"  {index:3d}. {(group / stem).as_posix()}")
 
 
 __all__ = [

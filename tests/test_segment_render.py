@@ -50,7 +50,7 @@ def execute(job, source, args, cache, monkeypatch):
 
 def test_segment_render_out_of_order_then_skip_complete(tmp_path, monkeypatch, runtime):
     source,doc,args=source_and_args(tmp_path,monkeypatch)
-    jobs,_,cache=build_jobs([source],Path(args.output_dir),False,job_max_chars=190,max_chars=40,max_phoneme_chars=40)
+    jobs,_,cache=build_jobs([source],Path(args.output_dir),False,job_max_chars=190,max_chars=40,max_phoneme_chars=40,max_part_minutes=args.max_part_minutes)
     assert len(jobs)>2 and len(doc.chapters)==1
     for job in reversed(jobs):
         assert execute(job,source,args,cache[source],monkeypatch)==0
@@ -64,14 +64,14 @@ def test_segment_render_out_of_order_then_skip_complete(tmp_path, monkeypatch, r
     assert ' '.join(' '.join(texts).split())==' '.join(doc.chapters[0].text.split())
     assert len(set(artifact_paths))==len(artifact_paths)
     assert all(Path(path).stat().st_size>0 for path in artifact_paths)
-    again,skipped,_=build_jobs([source],Path(args.output_dir),False,job_max_chars=190,max_chars=40,max_phoneme_chars=40)
+    again,skipped,_=build_jobs([source],Path(args.output_dir),False,job_max_chars=190,max_chars=40,max_phoneme_chars=40,max_part_minutes=args.max_part_minutes)
     assert again==[] and len(skipped)==len(jobs)
 
 
 def test_segment_interrupt_keeps_other_outputs_and_resumes_exactly(tmp_path, monkeypatch, runtime):
     source,doc,args=source_and_args(tmp_path,monkeypatch)
     output=Path(args.output_dir)
-    jobs,_,cache=build_jobs([source],output,False,job_max_chars=190,max_chars=40,max_phoneme_chars=40)
+    jobs,_,cache=build_jobs([source],output,False,job_max_chars=190,max_chars=40,max_phoneme_chars=40,max_part_minutes=args.max_part_minutes)
     assert execute(jobs[1],source,args,cache[source],monkeypatch)==0
     sibling=output/jobs[1].output_subdir/(jobs[1].output_name+'.json')
     sibling_bytes=sibling.read_bytes()
@@ -86,7 +86,7 @@ def test_segment_interrupt_keeps_other_outputs_and_resumes_exactly(tmp_path, mon
     checkpoint=output/jobs[0].output_subdir/(jobs[0].output_name+'.resume.json')
     assert json.loads(checkpoint.read_text())['completed_chunks']==1
     assert sibling.read_bytes()==sibling_bytes
-    pending,skipped,_=build_jobs([source],output,False,job_max_chars=190,max_chars=40,max_phoneme_chars=40)
+    pending,skipped,_=build_jobs([source],output,False,job_max_chars=190,max_chars=40,max_phoneme_chars=40,max_part_minutes=args.max_part_minutes)
     resumed=next(job for job in pending if job.segment_index==1)
     assert (resumed.text_start,resumed.text_end,resumed.render_max_chars)==(jobs[0].text_start,jobs[0].text_end,40)
     assert len(skipped)==1

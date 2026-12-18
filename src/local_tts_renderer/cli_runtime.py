@@ -65,7 +65,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--chapter-index", type=int, help="Render only one extracted chapter by 1-based index.")
     parser.add_argument("--chapter-text-start", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--chapter-text-end", type=int, help=argparse.SUPPRESS)
-    parser.add_argument("--chapter-cache", help="Optional JSON cache with pre-extracted chapters for faster chapter jobs.")
+    parser.add_argument("--chapter-cache", help="Verified document snapshot from the batch planner for this source and Markdown settings.")
     parser.add_argument("--output-subdir", help="Optional output subdirectory under --output-dir for chapter batch jobs.")
     parser.add_argument("--output-name", help="Optional base output name for chapter batch jobs.")
     parser.add_argument("--md-single-chapter", action="store_true", help="Treat Markdown input as one chapter instead of splitting on headings.")

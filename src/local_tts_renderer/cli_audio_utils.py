@@ -4,6 +4,7 @@ import contextlib
 import os
 import re
 import time
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ try:
 except ModuleNotFoundError:
     _lameenc = None
 
+from .audio_integrity import validate_samples
 from .part_naming import numbered_part_stem, split_numbered_title
 from .cli_chunking_utils import split_text_for_retry
 from .cli_models import AudioMetadata
@@ -62,7 +64,7 @@ def create_audio_with_retry(
     try:
         use_full_trim = trim_mode == "full"
         samples, sample_rate = kokoro.create(text, voice=voice, speed=speed, lang=lang, trim=use_full_trim)
-        normalized = np.asarray(samples, dtype=np.float32)
+        normalized = validate_samples(samples, sample_rate)
         if trim_mode == "light":
             normalized = light_trim_audio(normalized, sample_rate)
         return [normalized], sample_rate
@@ -72,7 +74,9 @@ def create_audio_with_retry(
         retryable = (
             isinstance(exc, IndexError)
             or "bad allocation" in message
-            or "onnxruntimeerror" in message
+            or isinstance(exc, MemoryError)
+            or "out of memory" in message
+            or "failed to allocate memory" in message
             or "arraymemoryerror" in exc_name
             or "unable to allocate" in message
         )
@@ -176,51 +180,53 @@ def compute_part_output_paths(
     return wav_dir / f"{part_index:02d}-{base_name}.wav", mp3_dir / f"{part_index:02d}-{base_name}.mp3"
 
 
+def _encode_blocks(blocks, rate, channels, path: Path, bitrate, force):
+    if channels not in (1, 2):
+        raise ValueError("Only mono and stereo audio are supported")
+    if path.exists() and not force:
+        raise FileExistsError(f"Output already exists: {path}. Use --force to overwrite.")
+    encoder = build_mp3_encoder(sample_rate=rate, bitrate_kbps=bitrate, channels=channels)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary:
+            frames = 0
+            for block in blocks:
+                if not np.isfinite(block).all():
+                    raise ValueError("Invalid audio samples")
+                pcm = (np.clip(block, -1, 1) * 32767).astype(np.int16)
+                temporary.write(encoder.encode(pcm.tobytes()))
+                frames += len(block)
+            if not frames:
+                raise ValueError("Cannot encode empty audio")
+            temporary.write(encoder.flush())
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        if force:
+            os.replace(temporary_path, path)
+        else:
+            os.link(temporary_path, path)
+        return path
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 def write_mp3_from_wav(wav_path: Path, mp3_path: Path, bitrate_kbps: int, force: bool) -> Path:
     if not wav_path.exists():
         raise FileNotFoundError(f"Missing WAV input: {wav_path}")
-    if mp3_path.exists() and not force:
-        raise FileExistsError(f"Output already exists: {mp3_path}. Use --force to overwrite.")
-
-    audio, sample_rate = sf.read(str(wav_path), dtype="float32", always_2d=False)
-    if audio.ndim == 1:
-        channels = 1
-        pcm = np.clip(audio, -1.0, 1.0)
-        interleaved = (pcm * 32767.0).astype(np.int16)
-    else:
-        channels = audio.shape[1]
-        pcm = np.clip(audio, -1.0, 1.0)
-        interleaved = (pcm * 32767.0).astype(np.int16).reshape(-1)
-
-    encoder = build_mp3_encoder(sample_rate=sample_rate, bitrate_kbps=bitrate_kbps, channels=channels)
-
-    mp3_bytes = encoder.encode(interleaved.tobytes())
-    mp3_bytes += encoder.flush()
-    mp3_path.parent.mkdir(parents=True, exist_ok=True)
-    mp3_path.write_bytes(mp3_bytes)
-    return mp3_path
+    with sf.SoundFile(wav_path) as source:
+        return _encode_blocks(source.blocks(blocksize=65536, dtype="float32"),
+                              source.samplerate, source.channels, mp3_path, bitrate_kbps, force)
 
 
 def write_mp3_from_audio(audio: np.ndarray, sample_rate: int, mp3_path: Path, bitrate_kbps: int, force: bool) -> Path:
-    if mp3_path.exists() and not force:
-        raise FileExistsError(f"Output already exists: {mp3_path}. Use --force to overwrite.")
-
-    if audio.ndim == 1:
-        channels = 1
-        pcm = np.clip(audio, -1.0, 1.0)
-        interleaved = (pcm * 32767.0).astype(np.int16)
-    else:
-        channels = audio.shape[1]
-        pcm = np.clip(audio, -1.0, 1.0)
-        interleaved = (pcm * 32767.0).astype(np.int16).reshape(-1)
-
-    encoder = build_mp3_encoder(sample_rate=sample_rate, bitrate_kbps=bitrate_kbps, channels=channels)
-
-    mp3_bytes = encoder.encode(interleaved.tobytes())
-    mp3_bytes += encoder.flush()
-    mp3_path.parent.mkdir(parents=True, exist_ok=True)
-    mp3_path.write_bytes(mp3_bytes)
-    return mp3_path
+    audio = np.asarray(audio, dtype=np.float32)
+    if audio.ndim not in (1, 2):
+        raise ValueError("Expected mono or stereo audio")
+    channels = 1 if audio.ndim == 1 else audio.shape[1]
+    blocks = (audio[start:start + 65536] for start in range(0, len(audio), 65536))
+    return _encode_blocks(blocks, sample_rate, channels, mp3_path, bitrate_kbps, force)
 
 
 def write_mp3_tags(mp3_path: Path, title: str, track_number: int, metadata: AudioMetadata, album_title: str | None = None) -> None:
@@ -283,10 +289,12 @@ def cross_process_io_gate(lock_path: Path):
 
 
 def extract_track_number(stem: str, fallback: int) -> int:
-    match = re.match(r"^(\d+)", stem)
-    if match:
-        return int(match.group(1))
-    return fallback
+    match = re.match(r"^(\d+)(?:-(\d+)(?:-(\d+))?(?=\s+-\s+|$))?", stem)
+    if not match:
+        return max(1, fallback)
+    # Preserve lexical chapter, segment and physical part order in a numeric ID3 field.
+    chapter, segment, part = (int(value or 0) for value in match.groups())
+    return max(1, chapter * 100_000_000 + segment * 10_000 + part)
 
 
 def build_output_paths(output_root: Path, part_count: int) -> list[tuple[Path, Path]]:

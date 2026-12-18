@@ -8,6 +8,8 @@ from .document_helpers import slugify
 
 
 def expand_pattern(item: str) -> list[Path]:
+    if Path(item).exists():
+        return [Path(item)]
     if any(character in item for character in "*?[]"):
         return [Path(path) for path in sorted(glob.glob(item, recursive=True))]
     return [Path(item)]

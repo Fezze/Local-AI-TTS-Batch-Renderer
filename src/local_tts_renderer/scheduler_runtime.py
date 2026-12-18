@@ -9,6 +9,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from .part_naming import checkpoint_path_for
 
 from .document_helpers import slugify
 from .scheduler_failures import print_final_job_failure
@@ -358,6 +359,7 @@ def run_worker(
                             bufsize=1,
                             start_new_session=(os.name != "nt"),
                         )
+                        job.fresh_pending = False
                         if persistent_client is None:
                             register_process(worker.name, process)
                     return_code, timed_out, saw_cuda_error = _monitor_process(
@@ -419,6 +421,8 @@ def run_worker(
                         retry_job = replace(
                             job,
                             attempt=job.attempt + 1,
+                            render_max_chars=(job.render_max_chars if checkpoint_path_for(
+                                output_dir / job.output_subdir / job.output_name).exists() else None),
                             preferred_provider=retry_provider,
                             fallback_locked=fallback_locked,
                         )

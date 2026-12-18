@@ -302,9 +302,24 @@ available, the scheduler creates CPU workers.
 
 Each source writes audio, JSON manifests, and atomic resume checkpoints under its
 output subtree. Batch runs additionally write `runner.jsonl`, per-job logs, and a
-chapter cache. Completed batch jobs are normally skipped.
+content-addressed document snapshot under `.cache/documents`. Both worker modes
+use this snapshot. The `--chapter-cache` option expects a planner snapshot tied
+to the source and Markdown options. Rerun the planner to replace a legacy chapter list.
 
-After an interrupted Windows run, first preserve the checkpoint:
+The scheduler checks the text, render settings, and audio checksums before
+skipping a job. Older manifests without the required settings cannot establish
+a match. Use a new output directory to keep existing audio, or `--force` to
+replace it. Use `--fresh` to discard unfinished work. The renderer locks a job
+while writing, so independent chapters can run concurrently. Keep custom names
+to one filename component and use relative paths for `--output-subdir`.
+
+`--keep-chunks` also writes individual WAV chunks in MP3-only mode.
+`--max-chars` caps the worker chunk size. Set `--max-phoneme-chars 0` to
+disable the secondary cap. A resume uses the saved chunk size.
+
+The Windows recovery script stops matching renderer processes in the project
+virtual environment and removes inactive temporary sessions marked as owned by
+this project. It preserves checkpoints by default.
 
 ```powershell
 .\scripts\recover-after-abort.ps1

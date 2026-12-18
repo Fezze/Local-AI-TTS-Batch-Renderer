@@ -145,8 +145,8 @@ def expand_inputs(items: list[str]) -> list[Path]:
         item_path = Path(item)
         if item_path.exists() and item_path.is_dir():
             expanded.extend(sorted(path for path in item_path.iterdir() if path.is_file() and path.suffix.lower() in source_suffixes))
-        elif any(ch in item for ch in "*?[]"):
-            expanded.extend(expand_pattern(item))
+        elif not item_path.exists() and any(ch in item for ch in "*?[]"):
+            expanded.extend(p for p in expand_pattern(item) if p.is_file() and p.suffix.lower() in source_suffixes)
         else:
             expanded.append(item_path)
     unique: list[Path] = []

@@ -12,7 +12,7 @@ from .sources import MarkdownIngestOptions, SourceLoadOptions, load_source
 from .sources.model import SourceChapter, SourceDocument, SourceMetadata, SourceNavigationNode
 
 
-SOURCE_SCAN_CACHE_VERSION = 4
+SOURCE_SCAN_CACHE_VERSION = 5
 
 
 def _navigation_to_payload(nodes: list[SourceNavigationNode]) -> list[dict[str, object]]:
@@ -134,6 +134,7 @@ def build_jobs_for_source(
     max_part_minutes: float = DEFAULT_MAX_PART_MINUTES,
     speed: float = DEFAULT_SPEED,
     silence_ms: int = DEFAULT_SILENCE_MS,
+    render_settings: dict | None = None,
 ) -> tuple[list[ChapterJob], list[ChapterJob], dict[Path, Path]]:
     from .scheduler_jobs import build_jobs
 
@@ -149,7 +150,7 @@ def build_jobs_for_source(
         job_max_chars=job_max_chars,
         max_chars=max_chars,
         max_phoneme_chars=max_phoneme_chars,
-        max_part_minutes=max_part_minutes, speed=speed, silence_ms=silence_ms,
+        max_part_minutes=max_part_minutes, speed=speed, silence_ms=silence_ms, render_settings=render_settings,
     )
 
 

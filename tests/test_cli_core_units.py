@@ -141,7 +141,7 @@ def test_output_path_helpers_and_gate() -> None:
         out_root = tmp / "book" / "chapter"
         wav_mp3 = cli.build_output_paths(out_root, part_count=2)
         assert len(wav_mp3) == 2
-        assert cli.extract_track_number("04-02 - Neutral", fallback=9) == 4
+        assert cli.extract_track_number("04-02 - Neutral", fallback=9) == 400_020_000
         assert cli.extract_track_number("Neutral", fallback=9) == 9
 
         lock = tmp / ".lock"
