@@ -66,7 +66,7 @@ def _backend_type(library, data_path):
 
         @classmethod
         def supported_languages(cls):
-            return languages
+            return languages.copy()
 
         @classmethod
         def is_available(cls):
@@ -79,9 +79,53 @@ def make_backend(lang, diagnostics):
     from phonemizer.backend.espeak.wrapper import EspeakWrapper
     cls = _backend_type(str(EspeakWrapper.library()), str(getattr(EspeakWrapper, "_ESPEAK_DATA_PATH", None)))
     backend = cls(lang, preserve_punctuation=True, with_stress=True)
-    backend._punctuator = Punctuation(backend._punctuator)
-    if not diagnostics:
+    if hasattr(getattr(backend, "_punctuator", None), "_marks_re"):
+        backend._punctuator = Punctuation(backend._punctuator)
+    hooks = getattr(backend, "_words_mismatch", None)
+    if not diagnostics and all(callable(getattr(hooks, name, None))
+                               for name in ("count_text", "count_phonemized", "process")):
         backend._words_mismatch = SimpleNamespace(count_text=lambda _: None,
                                                   count_phonemized=lambda *_: None,
                                                   process=lambda lines: lines)
     return backend
+
+
+@lru_cache(maxsize=1)
+def _short_data_directory(source):
+    """Keep a private, real directory alive for the global eSpeak wrapper."""
+    import os
+    from pathlib import Path
+    import shutil
+    import tempfile
+
+    base = Path(tempfile.gettempdir()).resolve()
+    if os.name == "posix" and len(os.fsencode(base)) > 80:
+        base = Path("/tmp")
+    directory = tempfile.TemporaryDirectory(prefix="tts-", dir=base)
+    target = Path(directory.name) / "espeak-ng-data"
+    try:
+        if len(os.fsencode(target.resolve())) > 120:
+            raise RuntimeError("eSpeak needs a shorter temporary directory")
+        shutil.copytree(source, target)
+    except BaseException:
+        directory.cleanup()
+        raise
+    return directory, str(target)
+
+
+def espeak_options():
+    """Avoid a native process exit when bundled eSpeak cannot use a long path.
+
+    The wrapper resolves directory symlinks. A real directory is required.
+    Keep the default library and the original phoneme data unchanged.
+    """
+    import os
+    from pathlib import Path
+    import espeakng_loader
+    from kokoro_onnx.config import EspeakConfig
+
+    source = Path(espeakng_loader.get_data_path()).resolve()
+    if len(os.fsencode(source)) <= 120:
+        return {}
+    _, path = _short_data_directory(source)
+    return {"espeak_config": EspeakConfig(data_path=path)}

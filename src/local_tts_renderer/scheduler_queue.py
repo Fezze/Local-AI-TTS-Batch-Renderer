@@ -28,6 +28,8 @@ def unrestricted(job, limit, policy="allow"):
 
 class PendingJobs:
     def __init__(self, jobs, cpu_max_chars, gpu_short_first, policy="allow"):
+        if policy not in ("allow", "budget"):
+            raise ValueError(f"Unknown CPU segment policy: {policy}")
         self.policy = policy
         self.limit = cpu_max_chars
         self.short_first = gpu_short_first
@@ -46,7 +48,11 @@ class PendingJobs:
         self._jobs[ticket] = job
         key = job_key(job)
         entry = key, ticket
-        heappush(self._heaps['fallback'], entry)
+        if job.require_gpu and job.preferred_provider in (None, CPU):
+            del self._jobs[ticket]
+            raise ValueError("GPU-only jobs require an accelerator provider")
+        if not job.require_gpu:
+            heappush(self._heaps['fallback'], entry)
         if job.preferred_provider == CPU:
             heappush(self._heaps['preferred'], entry)
             return
@@ -93,7 +99,7 @@ class PendingJobs:
         return chosen[1] if chosen else None
 
 
-def select_list(jobs, provider, budget, gpu_active, limit, short_first):
+def select_list(jobs, provider, budget, gpu_active, limit, short_first, policy="allow"):
     """Compatibility for callers passing a list and expecting a list index."""
     if provider != CPU:
         eligible = (i for i, j in enumerate(jobs) if j.preferred_provider in (None, provider))
@@ -103,12 +109,14 @@ def select_list(jobs, provider, budget, gpu_active, limit, short_first):
         job = jobs[index]
         if job.preferred_provider == CPU:
             rank = 0
-        elif job.preferred_provider is None and (unrestricted(job, limit) or
+        elif job.preferred_provider is None and (unrestricted(job, limit, policy) or
                 (job.estimated_chars <= limit and job.estimated_chunks <= budget)):
             rank = 1
         else:
             rank = 2
         return rank, job_key(job)
 
-    choice = min(range(len(jobs)), key=priority)
+    choice = min((i for i, j in enumerate(jobs) if not j.require_gpu), key=priority, default=None)
+    if choice is None:
+        return None
     return None if gpu_active and priority(choice)[0] == 2 else choice

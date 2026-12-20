@@ -21,14 +21,17 @@ def test_reused_espeak_produces_identical_phonemes():
     backend = cached.backend
     maps = Path('/proc/self/maps')
     def native_copies():
-        return set() if not maps.exists() else {
-            line.split()[-1] if not line.endswith('(deleted)') else line.split()[-2]
-            for line in maps.read_text().splitlines() if 'libespeak' in line
-        }
+        if not maps.exists():
+            return set()
+        with maps.open(errors="replace") as stream:
+            return {line.split(maxsplit=5)[-1].strip().removesuffix(" (deleted)")
+                    for line in stream if "libespeak" in line}
     before = native_copies()
     for _ in range(12):
         cached.phonemize(samples[0])
+        assert cached.backend is backend
     assert native_copies() == before
     assert cached.backend is backend
     assert cached.tokenize(expected[0]) == original.tokenize(expected[0])
     assert cached.phonemize(samples[0], lang='en-gb') == original.phonemize(samples[0], lang='en-gb')
+    assert cached.phonemize(samples[0], lang='en-us') == expected[0]

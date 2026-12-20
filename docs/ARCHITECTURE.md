@@ -231,3 +231,30 @@ progress and advances checkpoints. Speculative work never commits output.
 A failed or partial render cancels queued work and drains running calls.
 The Kokoro adapter preserves the installed 0.4.7 split algorithm, token padding,
 voice selection by token count, input types, speed and optional trimming.
+
+### Worker identity and recovery
+
+The run assigns each worker a provider and a device. A process can switch to
+CPU after a recognized provider failure. One thread creates the replacement
+while other callers wait. CPU calls are serialized after takeover. An already
+running GPU call can finish and still supplies its original ordered result.
+A fresh process starts with the assigned provider. A strict retry retains its
+GPU requirement even when no GPU is active. A locked CPU retry requires a live
+dedicated CPU worker.
+
+A queue claim and the active status update share a critical section. New jobs
+wake all waiters because a selected waiter might be ineligible. GPU activity
+begins inside the per-device bootstrap lock. Idle waits, voice loading and CPU
+session creation are outside the native GPU activity interval.
+
+The persistent worker checks source identity, Markdown settings and session
+configuration before reporting reuse. It restores the caller's argument list
+at shutdown. On long installation paths the phonemizer uses a process-private
+short directory with the same bundled eSpeak data. Directory symlinks do not
+solve this issue because the wrapper resolves them before calling eSpeak.
+
+A render owns its prepared text cache. Cached inputs are read-only to ORT.
+A cancelled write between audio and silence discards the incomplete part.
+Only an ordered complete chunk advances progress. Cleanup stops heartbeats,
+aborts unfinished output and drains active calls while retaining the first
+failure and attaching later cleanup errors as notes.

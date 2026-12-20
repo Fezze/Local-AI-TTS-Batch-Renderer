@@ -116,3 +116,29 @@ def test_partial_tasks_continue_in_same_healthy_session(tmp_path, monkeypatch, r
 def test_numbered_part_ownership_stays_scoped(stem, owned):
     from local_tts_renderer.cli_render_cleanup import _owned_stem
     assert _owned_stem(stem, '01-Chapter-segment-0001') is owned
+
+
+@pytest.mark.parametrize('raw', ['{', '{}', '{"command":"render"}', '{"command":"unknown"}'])
+def test_invalid_command(raw):
+    output = io.StringIO()
+    worker_server.serve([raw], output)
+    assert json.loads(output.getvalue())['event'] == 'error'
+
+
+def test_reject_session_change_and_preserve_result(tmp_path, monkeypatch, runtime):
+    source, _, args = source_and_args(tmp_path, monkeypatch)
+    jobs, _, caches = build_jobs([source], Path(args.output_dir), False, job_max_chars=190,
+                                 max_chars=40, max_phoneme_chars=40)
+    commands = commands_for(jobs[:2], args, caches)
+    second = json.loads(commands[1])
+    second['argv'].extend(['--gpu-device-ids', '2'])
+    def unavailable():
+        raise OSError('RSS unavailable')
+    monkeypatch.setattr(worker_server, 'current_rss_bytes', unavailable)
+    output = io.StringIO()
+    original = sys.argv
+    worker_server.serve([commands[0], json.dumps(second)], output)
+    assert sys.argv is original
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [e['returncode'] for e in events if e['event'] == 'result'] == [0]
+    assert 'session settings changed' in events[-1]['error']

@@ -386,13 +386,49 @@ bash scripts/start-batch.sh --input book.epub --gpu-workers 2 --cpu-workers 0 \
 | `--gpu-max-workspace on\|off` | cuDNN workspace policy, default on. |
 | `--gpu-intra-op-threads`, `--cpu-intra-op-threads` | Positive count or auto. Batch divides available cores among processes. Single CLI auto uses ORT defaults. |
 | `--ort-spinning off\|on` | Active thread waiting, off by default. |
-| `--gpu-fallback-policy auto\|strict\|retry` | Auto can switch a failed session to CPU. Strict rejects GPU provider fallback. Retry returns provider failures to the scheduler for normal retry routing. Explicit CPU workers still run. |
+| `--gpu-fallback-policy auto\|strict\|retry` | Auto allows CPU takeover for provider failures. Strict requires the first requested provider. Retry returns provider failures to the scheduler and fails directly in single mode. Explicit CPU workers still run. |
 | `--phoneme-diagnostics off\|on` | Enable optional word count mismatch reporting. |
 | `--gpu-idle-release-seconds 0` | Batch only. A positive interval closes idle GPU workers. |
 | `--gpu-large-chapter-threshold 12000` | Batch character threshold independent of CPU budget. Existing chunk count threshold also applies. |
-| `--cpu-segment-policy allow\|budget` | Batch only. Budget applies CPU eligibility limits to segments while GPUs are busy. |
+| `--cpu-segment-policy allow\|budget` | Batch only. Budget applies CPU eligibility limits to segments while GPUs are busy, including segments with short titles. |
 | `--warmup-policy always\|persistent\|long\|off` | Batch only. Long skips warmup for subprocess jobs estimated at three chunks or fewer. |
 
 The batch startup message reports effective small and large chunk limits.
 Global and secondary limits can make them identical. Extra concurrency may
 increase memory use. These controls do not change the model or voice data.
+
+### Runtime and setup checks
+
+The doctor reports the imported ONNX Runtime path, version and provider list.
+Device readiness requires a real session. To compare the local model's output
+with Kokoro on CUDA, run the following from the project root with the development
+dependencies and model files installed.
+
+```bash
+LOCAL_TTS_TEST_CUDA=1 python -m pytest -q \
+  tests/test_execution_options.py::test_real_cuda_audio_matches_library \
+  tests/test_round6_runtime.py::test_persistent_cuda_render
+```
+
+Setup checks which ONNX Runtime package Python actually imports. If the CPU
+wheel shadows the GPU installation, setup reinstalls the GPU wheel and checks
+again. On Windows, a listed CUDA provider alone cannot verify native library
+readiness. Use the functional tests above with `$env:LOCAL_TTS_TEST_CUDA = "1"`
+in PowerShell. Python 3.11 or later and compatible native wheels are required.
+The round 6 device tests used Linux x86-64 and Python 3.12.
+
+For renders that need a deadline during native inference, use the batch CLI
+even for one input. Set `--worker-progress-timeout-seconds` to a positive
+interval appropriate for the longest chunk. The parent can terminate a stalled
+worker. The direct single-process command must wait for running native calls
+when cancelling. Keep the default progress timeout of zero to disable it.
+
+Batch worker counts accept 0 through 1024 per provider class. Shared CUDA
+sessions report the device and number of lanes, capped at four per device.
+Strict GPU retries retain GPU placement. A fresh worker process retries its
+assigned provider after an earlier process switched to CPU.
+
+Setup preserves a broken environment under a unique .venv-backup name.
+The optional Windows Defender helper previews only the output directory.
+Applying an exclusion requires -Apply and records the added path in a local
+defender-change JSON file. Leave scanning enabled unless an exclusion is needed.

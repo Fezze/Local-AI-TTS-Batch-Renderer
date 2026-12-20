@@ -235,14 +235,16 @@ def write_mp3_tags(mp3_path: Path, title: str, track_number: int, metadata: Audi
         id3 = ID3()
     for frame, text in ((TIT2, title), (TRCK, str(track_number)), (TALB, album_title or metadata.source_title),
                         (TPE1, metadata.author), (TPE2, metadata.author), (TDRC, metadata.published_date)):
+        id3.delall(frame.__name__)
         if text:
             id3.add(frame(encoding=3, text=[text]))
+    id3.pop("COMM:source:eng", None)
     if metadata.source_title:
-        id3.delall("COMM")
         id3.add(COMM(encoding=3, lang="eng", desc="source", text=metadata.source_title))
+    id3.delall("TPUB")
     if metadata.publisher:
-        id3.delall("TPUB")
         id3.add(TPUB(encoding=3, text=metadata.publisher))
+    id3.update_to_v23()
     id3.save(str(mp3_path), v2_version=3)
 
 

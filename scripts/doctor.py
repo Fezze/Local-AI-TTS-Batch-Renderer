@@ -14,7 +14,9 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from local_tts_renderer.providers import runtime_providers
+from local_tts_renderer.providers import runtime_providers, parse_provider_priority, build_worker_provider_list
+from local_tts_renderer.execution_options import devices
+from local_tts_renderer.scheduler_args import worker_count
 from local_tts_renderer.model_bootstrap import MODEL_ARTIFACTS, validate_model_file
 
 
@@ -60,19 +62,24 @@ def check_models(model_dir: Path) -> tuple[bool, list[str]]:
     return ok, messages
 
 
-def check_onnx(provider_order: str | None) -> tuple[bool, list[str]]:
+def check_onnx(provider_order: str | None, strict=False, gpu_workers=None, device_ids=(0,)) -> tuple[bool, list[str]]:
     try:
         import onnxruntime as ort
         available = list(runtime_providers(ort.get_available_providers))
     except Exception as exc:
         return False, [f"onnxruntime_probe=failed error={exc!r}"]
-    preferred = [p.strip() for p in (provider_order or "").split(",") if p.strip()]
-    if not preferred:
-        preferred = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    preferred = parse_provider_priority(provider_order)
     selected = next((p for p in preferred if p in available), None)
-    ok = selected is not None
+    if gpu_workers is not None and available:
+        selected = build_worker_provider_list(available, gpu_workers, 0 if gpu_workers else 1, preferred)[0]
+    ok = selected in available and (not strict or gpu_workers == 0 or selected == preferred[0])
     payload = {
         "available_providers": available,
+        "runtime_path": getattr(ort, "__file__", None),
+        "runtime_version": getattr(ort, "__version__", None),
+        "device_readiness": "not tested",
+        "requested_cuda_devices": device_ids,
+        "strict": strict,
         "preferred": preferred,
         "selected": selected,
     }
@@ -119,10 +126,13 @@ def check_py_compile(root: Path) -> tuple[bool, list[str]]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Preflight checks for Local AI TTS Batch Renderer.")
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="Preflight checks for Local AI TTS Batch Renderer.")
     parser.add_argument("--output-dir", "--out", default="out")
     parser.add_argument("--model-dir", default="models")
     parser.add_argument("--providers", default=None, help="Comma-separated provider order.")
+    parser.add_argument("--gpu-device-ids", type=devices, default=(0,))
+    parser.add_argument("--gpu-fallback-policy", choices=("strict", "auto", "retry"), default="auto")
+    parser.add_argument("--gpu-workers", type=worker_count)
     args, _ = parser.parse_known_args(argv)
 
     checks: list[tuple[str, bool, list[str]]] = []
@@ -135,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     model_ok, model_msgs = check_models(Path(args.model_dir).resolve())
     checks.append(("models", model_ok, model_msgs))
 
-    ort_ok, ort_msgs = check_onnx(args.providers)
+    ort_ok, ort_msgs = check_onnx(args.providers, args.gpu_fallback_policy == "strict", args.gpu_workers, args.gpu_device_ids)
     checks.append(("onnxruntime", ort_ok, ort_msgs))
 
     tmp_ok, tmp_msg = check_temp_dir()

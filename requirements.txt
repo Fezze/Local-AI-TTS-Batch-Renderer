@@ -6,7 +6,7 @@ nvidia-cudnn-cu12; platform_system == "Linux"
 nvidia-cufft-cu12; platform_system == "Linux"
 nvidia-curand-cu12; platform_system == "Linux"
 soundfile>=0.12.1
-numpy>=1.26
+numpy>=2.0.2
 requests>=2.32
 lameenc>=1.8.1
 mutagen>=1.47

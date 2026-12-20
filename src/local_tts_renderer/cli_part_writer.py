@@ -108,11 +108,17 @@ class OutputPartWriter:
     @staticmethod
     @lru_cache(maxsize=8)
     def _silence(count):
-        return np.zeros(count, dtype=np.float32)
+        silence = np.zeros(count, dtype=np.float32)
+        silence.flags.writeable = False
+        return silence
 
     def write_silence(self, count):
-        if count:
-            self._encode(self._silence(count))
+        if count < 0:
+            raise ValueError("Negative silence length")
+        while count:
+            block = min(count, 65536)
+            self._encode(self._silence(block))
+            count -= block
 
     def write_audio(self, audio: np.ndarray) -> None:
         self._encode(validate_samples(audio, self.sample_rate))
@@ -122,13 +128,17 @@ class OutputPartWriter:
             self.wav_file.write(mono_audio)
         size = len(mono_audio)
         if not hasattr(self, "_samples") or self._samples.size < size:
-            self._samples = np.empty(size, dtype=np.float32)
-            self._pcm = np.empty(size, dtype=np.int16)
+            capacity = max(size, min(1 << 20, 2 * getattr(self, "_capacity", 0)))
+            self._samples, self._pcm = np.empty(capacity, dtype=np.float32), np.empty(capacity, dtype=np.int16)
+            self._capacity = capacity
         samples, pcm = self._samples[:size], self._pcm[:size]
         np.clip(mono_audio, -1.0, 1.0, out=samples)
         np.multiply(samples, 32767.0, out=pcm, casting="unsafe")
         self.mp3_handle.write(self.encoder.encode(pcm.tobytes()))
         self.samples_written += len(mono_audio)
+        if self._capacity > 1 << 20:
+            del self._samples, self._pcm
+            self._capacity = 0
 
     def close(self, force_numbered_first_part: bool = False) -> dict:
         self.mp3_handle.write(self.encoder.flush())
@@ -198,6 +208,13 @@ class OutputPartWriter:
             flush=True,
         )
         return part_payload
+
+    def discard_incomplete(self):
+        if not self.closed:
+            self.abort()
+            self.mp3_path.unlink(missing_ok=True)
+            if self.wav_file is not None:
+                self.wav_path.unlink(missing_ok=True)
 
     def abort(self) -> None:
         if self.closed:

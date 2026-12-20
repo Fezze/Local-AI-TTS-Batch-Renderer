@@ -18,6 +18,7 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["local_tts_renderer", "local_tts_renderer.*"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

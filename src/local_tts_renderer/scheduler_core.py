@@ -151,9 +151,24 @@ def _execute(args, inputs, runtime, runner_log, plans, chapter_jobs, skipped_job
     planning_error = None
     debug_log(args.debug, lambda: f"pending_jobs_initialized={len(pending_jobs)} total_chunks={total_chunks}")
     batch_started_at = time.time()
+    worker_errors = []
+
+    def supervise(worker, *params):
+        try:
+            run_worker(worker, *params)
+        except Exception as exc:
+            with scheduler_condition:
+                worker_errors.append({"worker": worker.name, "error": repr(exc)})
+                scheduler_condition.notify_all()
+            print(f"[batch:worker-error] worker={worker.name} error={exc!r}", flush=True)
+        finally:
+            with scheduler_condition:
+                statuses[worker.name] = WorkerStatus(retired=True)
+                scheduler_condition.notify_all()
+
     threads = [
         threading.Thread(
-            target=run_worker,
+            target=supervise,
             args=(worker, pending_jobs, args, runner_log, runtime.python_exe, runtime.script_path, len(chapter_jobs), total_chunks, statuses, counters, scheduler_condition, batch_started_at, worker_temp_dirs, chapter_cache_map, None),
             daemon=True,
         )
@@ -174,7 +189,7 @@ def _execute(args, inputs, runtime, runner_log, plans, chapter_jobs, skipped_job
                     with scheduler_condition:
                         for job in queued[start:start + 64]:
                             pending_jobs.append(job)
-                        scheduler_condition.notify(min(64, len(queued) - start))
+                        scheduler_condition.notify_all()
         except KeyboardInterrupt:
             args._scheduler_stop.set()
             raise
@@ -221,7 +236,7 @@ def _execute(args, inputs, runtime, runner_log, plans, chapter_jobs, skipped_job
     done_jobs = counters["done"]
     failed_jobs = counters["failed"]
     pending_count = max(len(pending_jobs), len(chapter_jobs) - done_jobs - failed_jobs, 0)
-    exit_code = 2 if planning_error else int(bool(failed_jobs or pending_count))
+    exit_code = 2 if planning_error else int(bool(failed_jobs or pending_count or worker_errors))
     print(
         f"[batch] finished | done {done_jobs}/{len(chapter_jobs)} | "
         f"failed {failed_jobs} | pending {pending_count}",
@@ -233,6 +248,7 @@ def _execute(args, inputs, runtime, runner_log, plans, chapter_jobs, skipped_job
         {
             "ts": timestamp(),
             "event": "batch_finish",
+            **({"worker_errors": worker_errors} if worker_errors else {}),
             **({"planning_error": str(planning_error)} if planning_error else {}),
             "inputs": len(inputs),
             "chapter_jobs": len(chapter_jobs),

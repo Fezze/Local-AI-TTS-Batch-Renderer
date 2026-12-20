@@ -231,7 +231,8 @@ except KeyboardInterrupt:
     cmd = [sys.executable, '-u', '-c', script]
     if not persistent:
         cmd.extend(argv)
-    payload = dict(command='render', argv=argv, job_id='one', attempt=1, snapshot='unused')
+    jobs, _, _ = scheduler_jobs.build_jobs([source], tmp_path / 'out', False)
+    payload = dict(command='render', argv=argv, job_id='one', attempt=1, snapshot=jobs[0].document_snapshot)
     proc = subprocess.run(cmd, input=json.dumps(payload) + '\n', text=True, capture_output=True, timeout=15,
                           env={**os.environ, 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src')})
     if persistent:

@@ -1,5 +1,5 @@
 """Worker-local argument templates and a reusable heartbeat timer."""
-from argparse import Namespace
+from copy import deepcopy
 from contextlib import contextmanager
 import threading
 from time import monotonic
@@ -24,19 +24,21 @@ class WorkerArguments:
         if self.keys is not None and len(argv) == len(self.keys):
             if all(value == self.keys[i] or (i in self.slots and not value.startswith("-"))
                    for i, value in enumerate(argv)):
-                args = Namespace(**vars(self.template))
+                args = deepcopy(self.template)
                 try:
                     for index, (name, convert) in self.slots.items():
-                        setattr(args, name, convert(argv[index]))
+                        if argv[index] != self.keys[index]:
+                            setattr(args, name, convert(argv[index]))
                     return args
                 except ValueError:
                     pass
         parsed = full_parse()
         self.keys = tuple(argv)
-        self.template = Namespace(**vars(parsed))
+        self.template = deepcopy(parsed)
         self.slots = {index + 1: (flag[2:].replace("-", "_"), self.dynamic[flag])
                       for index, flag in enumerate(argv[:-1]) if flag in self.dynamic}
-        if len(parsed.input or []) != 1:
+        if (len(parsed.input or []) != 1 or "--" in argv or
+                len({name for name, _ in self.slots.values()}) != len(self.slots)):
             self.keys = None
         return parsed
 
@@ -50,10 +52,12 @@ class Heartbeat:
 
     def schedule(self, interval, emit):
         with self.condition:
+            if self.closed or self.emit is not None:
+                raise RuntimeError("Heartbeat already scheduled or closed")
             self.emit = emit
             self.interval = interval
             self.deadline = monotonic() + interval
-            if self.thread is None:
+            if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._run, name="tts-heartbeat", daemon=True)
                 self.thread.start()
             self.condition.notify()
@@ -70,17 +74,31 @@ class Heartbeat:
                 if self.emit is None:
                     self.condition.wait()
                 elif (delay := self.deadline - monotonic()) > 0:
-                    self.condition.wait(delay)
+                    self.condition.wait(min(delay, threading.TIMEOUT_MAX))
                 else:
-                    self.emit()
-                    self.deadline = monotonic() + self.interval
+                    callback = self.emit
+                    self.deadline += self.interval
+                    self.condition.release()
+                    try:
+                        callback()
+                    except Exception:
+                        # Disable a failed output sink until the next render.
+                        with self.condition:
+                            if self.emit is callback:
+                                self.emit = None
+                    finally:
+                        self.condition.acquire()
+                        if self.emit is callback and self.deadline <= monotonic():
+                            self.deadline = monotonic() + self.interval
 
     def close(self):
         with self.condition:
             self.closed = True
             self.condition.notify()
         if self.thread:
-            self.thread.join()
+            self.thread.join(timeout=5)
+            if self.thread.is_alive():
+                raise RuntimeError("Heartbeat output did not stop")
 
 
 _session = threading.local()

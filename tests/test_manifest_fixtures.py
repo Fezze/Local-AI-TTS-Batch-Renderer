@@ -20,8 +20,12 @@ def _mk_tmp_dir() -> Path:
     return path
 
 
+_AUDIO = np.full(24000, 0.125, dtype=np.float32)
+_AUDIO.flags.writeable = False
+
+
 def _fake_audio(**kwargs):  # type: ignore[no-untyped-def]
-    return [np.zeros(24000, dtype=np.float32)], 24000
+    return [_AUDIO], 24000
 
 
 def _canonical_manifest(manifest: dict) -> dict:
@@ -93,6 +97,12 @@ def test_render_audio_manifest_order_from_markdown(monkeypatch) -> None:
         expected = json.loads((Path(__file__).parent / "snapshots" / "manifest_order_md.json").read_text(encoding="utf-8"))
         assert _canonical_manifest(manifest) == expected
         assert _canonical_manifest(saved) == expected
+        assert [c["chapter_index"] for c in saved["chunks"]] == [
+            next(i for i, chapter in enumerate(chapters, 1) if chapter.title == c["chapter"])
+            for c in saved["chunks"]]
+        paths = [Path(p["mp3_path"]) for p in saved["parts"]]
+        assert len(set(paths)) == len(paths) and all(path.is_file() for path in paths)
+        assert [p["mp3_sha256"] for p in saved["parts"]] == [p["mp3_sha256"] for p in manifest["parts"]]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -169,5 +179,11 @@ def test_render_audio_manifest_order_from_epub(monkeypatch) -> None:
         expected = json.loads((Path(__file__).parent / "snapshots" / "manifest_order_epub.json").read_text(encoding="utf-8"))
         assert _canonical_manifest(manifest) == expected
         assert _canonical_manifest(saved) == expected
+        assert [c["chapter_index"] for c in saved["chunks"]] == [
+            next(i for i, chapter in enumerate(chapters, 1) if chapter.title == c["chapter"])
+            for c in saved["chunks"]]
+        paths = [Path(p["mp3_path"]) for p in saved["parts"]]
+        assert len(set(paths)) == len(paths) and all(path.is_file() for path in paths)
+        assert [p["mp3_sha256"] for p in saved["parts"]] == [p["mp3_sha256"] for p in manifest["parts"]]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

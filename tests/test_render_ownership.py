@@ -1,4 +1,5 @@
 """Cross-job isolation, committed audio and resumable group boundaries."""
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -110,7 +111,8 @@ with output_lease(root, root / 'book', 'Two'):
     pass
 """
     with output_lease(tmp_path, tmp_path / 'book', 'One'):
-        subprocess.run([sys.executable, '-c', code, str(tmp_path)], check=True, timeout=20)
+        subprocess.run([sys.executable, '-c', code, str(tmp_path)], check=True, timeout=20,
+                       env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")})
         with pytest.raises(BlockingIOError):
             render(force=True)
     assert render()['parts']

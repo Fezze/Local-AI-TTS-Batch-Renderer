@@ -130,7 +130,7 @@ def test_active_server_sigterm_reports_interrupt_and_exits(tmp_path, monkeypatch
 
     source = tmp_path/'book.md'
     source.write_text('# Intro\nA complete sentence.')
-    snapshot = save_snapshot(tmp_path, load_source(source))
+    snapshot = save_snapshot(tmp_path, load_source(source), markdown=(False, 0, 0))
     script = '''
 import time
 from types import SimpleNamespace

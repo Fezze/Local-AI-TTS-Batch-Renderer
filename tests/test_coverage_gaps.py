@@ -6,7 +6,7 @@ import json
 import os
 import sys
 import tempfile
-import uuid
+import pytest
 import types
 import zipfile
 import threading
@@ -19,8 +19,13 @@ from local_tts_renderer.scheduler_types import ChapterJob, WorkerConfig, WorkerS
 from local_tts_renderer.sources.model import SourceDocument, SourceMetadata
 
 
+@pytest.fixture(autouse=True)
+def scratch_root(monkeypatch, tmp_path):
+    monkeypatch.setattr(_scratch_dir, "root", tmp_path, raising=False)
+
+
 def _scratch_dir(name: str) -> Path:
-    path = Path.cwd() / ".test_tmp" / f"{name}-{uuid.uuid4().hex}"
+    path = _scratch_dir.root / name
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -32,8 +37,10 @@ def test_cli_runtime_debug_and_temp_dir(monkeypatch) -> None:
     assert cli_runtime.is_debug_enabled() is True
 
     runtime_root = _scratch_dir("coverage-runtime")
-    runtime_root.mkdir(parents=True, exist_ok=True)
+    runtime_root = runtime_root / "new"
     monkeypatch.setenv("LOCAL_TTS_TEMP_DIR", str(runtime_root))
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(key, str(runtime_root))
     old_tempdir = tempfile.tempdir
     try:
         resolved = cli_runtime.configure_runtime_temp_dir(output_dir=runtime_root)
@@ -69,6 +76,7 @@ def test_cli_runtime_heartbeat_and_ensure_file(monkeypatch) -> None:
     target = _scratch_dir("coverage-file") / "file.bin"
     cli_runtime.ensure_file(target, "https://example.test/file.bin")
     assert target.read_bytes() == b"abc"
+    cli_runtime.ensure_file(target, "https://example.test/file.bin")
     assert calls == [("iter", True, 1024 * 1024)]
 
 
@@ -140,6 +148,7 @@ def test_cli_entry_md_flags(monkeypatch) -> None:
         return SourceDocument(path=path, metadata=SourceMetadata(source_title="s"), chapters=chapters)
 
     monkeypatch.setattr(cli_entry, "load_source", fake_load_source)
+    monkeypatch.setattr(cli_entry, "initialize_session", lambda *_: (object(), {}))
     monkeypatch.setattr(cli_entry, "build_group_directory_map", lambda chapters: {})
     monkeypatch.setattr(cli_entry, "render_audio", lambda **kwargs: {"parts": [], "chunk_count": 1, "voice": "v"})
     assert cli_entry.main() == 0
@@ -196,6 +205,7 @@ def test_cli_entry_list_and_partial_branches(monkeypatch) -> None:
     common["chapter_index"] = 1
     common["output_dir"] = str(_scratch_dir("entry-out2"))
     monkeypatch.setattr(cli_entry, "parse_args", lambda: argparse.Namespace(**common))
+    monkeypatch.setattr(cli_entry, "initialize_session", lambda *_: (object(), {}))
     monkeypatch.setattr(cli_entry, "build_group_directory_map", lambda chapters: {})
     monkeypatch.setattr(cli_entry, "render_audio", lambda **kwargs: (_ for _ in ()).throw(cli_entry.PartialRunComplete()))
     assert cli_entry.main() == 75
@@ -319,7 +329,8 @@ def test_scheduler_runtime_keeps_venv_python_symlink(monkeypatch) -> None:
     finally:
         import shutil
 
-        shutil.rmtree(tmp_path, ignore_errors=True)
+        shutil.rmtree(tmp_path)
+        assert not tmp_path.exists()
 
 
 def test_cli_runtime_provider_and_espeak(monkeypatch) -> None:
@@ -380,107 +391,39 @@ def test_cli_runtime_provider_and_espeak(monkeypatch) -> None:
     finally:
         import shutil
 
-        shutil.rmtree(tmp_path, ignore_errors=True)
+        shutil.rmtree(tmp_path)
+        assert not tmp_path.exists()
 
 
-def test_scheduler_process_controls(monkeypatch) -> None:
-    real_thread_cls = threading.Thread
-    proc = type("P", (), {"pid": 123, "poll": lambda self: None})()
-    killed: list[tuple[str, bool]] = []
-    monkeypatch.setattr(scheduler_process.subprocess, "run", lambda *a, **k: killed.append(("taskkill", True)))
-    monkeypatch.setattr(scheduler_process.os, "name", "nt", raising=False)
+@pytest.mark.parametrize("keys, expected", [("pr1h", ["all", "gpu-1"]), ("d", []), ("dd", [])])
+def test_scheduler_process_controls(monkeypatch, keys, expected):
+    monkeypatch.setattr(scheduler_process, "os", types.SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("LOCAL_TTS_DEBUG", "0")
+    killed = []
+    proc = types.SimpleNamespace(pid=123, poll=lambda: None)
+    monkeypatch.setattr(scheduler_process.subprocess, "run", lambda *a, **k: killed.append(a))
     scheduler_process.terminate_process_tree(proc, force=True)
     assert killed
+    done = threading.Event()
+    calls = []
+    queue = list(keys)
 
-    calls: list[str] = []
+    def available():
+        if not queue:
+            done.set()
+        return bool(queue)
 
-    class FakeMsvcrt:
-        seq = iter(["p", "r", "1", "h"])
-        done = False
-
-        @staticmethod
-        def kbhit():
-            return not FakeMsvcrt.done
-
-        @staticmethod
-        def getwch():
-            key = next(FakeMsvcrt.seq, "")
-            if not key:
-                FakeMsvcrt.done = True
-            return key
-
-    class FakeThread:
-        def __init__(self, target, name, daemon):
-            self.target = target
-
-        def start(self):
-            stop_event = None
-            if self.target.__closure__:
-                for cell in self.target.__closure__:
-                    if isinstance(cell.cell_contents, threading.Event):
-                        stop_event = cell.cell_contents
-                        break
-            worker = real_thread_cls(target=self.target, daemon=True)
-            worker.start()
-            if stop_event is None:
-                worker.join(timeout=2)
-                return
-            import time as _time
-
-            _time.sleep(0.05)
-            stop_event.set()
-            worker.join(timeout=2)
-
-    monkeypatch.setitem(sys.modules, "msvcrt", FakeMsvcrt)
-    monkeypatch.setattr(scheduler_process.threading, "Thread", FakeThread)
-    monkeypatch.setattr(scheduler_process, "terminate_all_active_processes", lambda force=True: calls.append("all"))
-    monkeypatch.setattr(scheduler_process, "terminate_active_process", lambda name, force=True: calls.append(name) or True)
-    cond = threading.Condition()
+    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(kbhit=available, getwch=lambda: queue.pop(0)))
+    monkeypatch.setattr(scheduler_process, "terminate_all_active_processes", lambda force=False: calls.append("all" if force else "soft"))
+    monkeypatch.setattr(scheduler_process, "terminate_active_process", lambda name, force=False: calls.append(name if force else "soft") or True)
     workers = [WorkerConfig(name="gpu-1", provider="CUDAExecutionProvider")]
-    stop_event, thread = scheduler_process.start_console_controls(cond, workers, enabled=True)
-    assert thread is not None
-    assert calls
-
-
-def test_scheduler_process_debug_toggle(monkeypatch) -> None:
-    real_thread_cls = threading.Thread
-    monkeypatch.setattr(scheduler_process.os, "name", "nt", raising=False)
-    monkeypatch.delenv("LOCAL_TTS_DEBUG", raising=False)
-
-    class FakeMsvcrt:
-        seq = iter(["d"])
-
-        @staticmethod
-        def kbhit():
-            return True
-
-        @staticmethod
-        def getwch():
-            return next(FakeMsvcrt.seq, "")
-
-    class FakeThread:
-        def __init__(self, target, name, daemon):
-            self.target = target
-
-        def start(self):
-            worker = real_thread_cls(target=self.target, daemon=True)
-            worker.start()
-            import time as _time
-
-            _time.sleep(0.02)
-            worker_event = None
-            if self.target.__closure__:
-                for cell in self.target.__closure__:
-                    if isinstance(cell.cell_contents, threading.Event):
-                        worker_event = cell.cell_contents
-                        break
-            if worker_event is not None:
-                worker_event.set()
-            worker.join(timeout=2)
-
-    monkeypatch.setitem(sys.modules, "msvcrt", FakeMsvcrt)
-    monkeypatch.setattr(scheduler_process.threading, "Thread", FakeThread)
-    cond = threading.Condition()
-    stop_event, thread = scheduler_process.start_console_controls(cond, [WorkerConfig(name="gpu-1", provider="CUDAExecutionProvider")], enabled=True)
-    assert thread is not None
-    assert "LOCAL_TTS_DEBUG" in os.environ
+    stop, thread = scheduler_process.start_console_controls(threading.Condition(), workers, enabled=True)
+    try:
+        assert done.wait(5)
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert calls == expected
+    assert scheduler_process.os.environ.get("LOCAL_TTS_DEBUG", "0") == ("1" if keys == "d" else "0")
+    assert not scheduler_process.is_scheduler_paused()

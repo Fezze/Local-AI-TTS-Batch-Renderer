@@ -65,15 +65,36 @@ def prepare_scheduler_runtime(args, inputs: list[Path], output_dir: Path) -> Sch
     if (getattr(args, "gpu_fallback_policy", "auto") == "strict" and args.gpu_workers > 0
             and all(p == CPU for p in worker_providers)):
         raise ValueError("Strict GPU policy requires an available GPU provider")
+    if getattr(args, "gpu_fallback_policy", "auto") == "strict" and args.gpu_workers > 0:
+        if provider_priority[0] != worker_providers[0]:
+            raise ValueError(f"Strict GPU provider unavailable: {provider_priority[0]}")
     workers = build_worker_configs(worker_providers, getattr(args, "gpu_device_ids", (0,)),
                                    getattr(args, "gpu_session_mode", "") == "shared")
+    devices = getattr(args, "gpu_device_ids", (0,))
+    used = {worker.device_id for worker in workers if worker.provider == CUDA}
+    if used and len(used) < len(devices):
+        print(f"[batch:gpu] unused CUDA device IDs={sorted(set(devices) - used)}", flush=True)
+    if not used and (devices != (0,) or getattr(args, "gpu_session_mode", "") == "shared"):
+        print("[batch:gpu] CUDA device IDs and shared sessions require a CUDA worker", flush=True)
+    if args.providers and not set(provider_priority).intersection(available_providers):
+        print(f"[batch:providers] no requested provider available, using {worker_providers}", flush=True)
+    if sum(w.lanes for w in workers) < len(worker_providers):
+        print("[batch:gpu] Shared sessions support at most four lanes per device", flush=True)
+    for worker in workers:
+        if worker.provider == CUDA:
+            print(f"[batch:gpu] worker={worker.name} device={worker.device_id} lanes={worker.lanes}", flush=True)
     worker_providers = [w.provider for w in workers]
     args._thread_budget = thread_budget(len(workers))
     if hasattr(args, "gpu_large_chapter_max_chars"):
         from .scheduler_jobs import gpu_limit
         caps = [effective_limit(args, gpu_limit(args, large)) for large in (False, True)]
+        for kind, requested, actual in zip(("small", "large"),
+                (args.gpu_small_chapter_max_chars, args.gpu_large_chapter_max_chars), caps):
+            if requested < actual:
+                print(f"[batch:gpu] {kind} requested={requested} raised_to_floor={actual}", flush=True)
         print(f"[batch:gpu] small_limit={caps[0]} large_limit={caps[1]} "
-              f"same_effective_limit={caps[0] == caps[1]} threads_per_session={args._thread_budget}", flush=True)
+              f"same_effective_limit={caps[0] == caps[1]} gpu_threads={getattr(args, 'gpu_intra_op_threads', 0) or args._thread_budget} "
+              f"cpu_threads={getattr(args, 'cpu_intra_op_threads', 0) or args._thread_budget}", flush=True)
     from .model_bootstrap import verified_assets
     args._output_path = str(output_dir)
     if hasattr(args, "model_dir"):

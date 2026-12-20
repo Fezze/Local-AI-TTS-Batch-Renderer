@@ -18,7 +18,6 @@ from .cli_render_cleanup import read_untrusted_resume_state, reset_render_artifa
 from .sources import SourceChapter, SourceDocument
 
 from .defaults import (
-    DEFAULT_CPU_MAX_CHARS,
     DEFAULT_MAX_PART_MINUTES,
     DEFAULT_LANG, DEFAULT_VOICE, DEFAULT_TRIM_MODE,
     DEFAULT_SPEED,
@@ -31,7 +30,7 @@ from .scheduler_queue import PendingJobs, select_list, is_short_section_title
 from .scheduler_logging import debug_log
 from .worker_snapshot import save_snapshot
 from .scheduler_completion import CompletionCache, is_job_complete
-from .execution_options import warmup
+from .execution_options import warmup, worker_options
 from .scheduler_scan import build_jobs_for_source, load_document_for_jobs
 from .input_paths import validate_source_outputs
 from .render_guard import output_lease
@@ -272,7 +271,7 @@ def choose_worker_max_chars(worker: WorkerConfig, job: ChapterJob, args: argpars
             base = int(base * 1.2)
         return max(min(limit, 350), int(min(limit, base) * retry_shrink))
     large = (job.estimated_chunks >= DEFAULT_GPU_LARGE_CHAPTER_ESTIMATED_CHUNKS or
-             job.estimated_chars >= getattr(args, "gpu_large_chapter_threshold", DEFAULT_CPU_MAX_CHARS))
+             job.estimated_chars >= getattr(args, "gpu_large_chapter_threshold", 12000))
     return gpu_limit(args, large, retry_shrink)
 
 
@@ -292,6 +291,7 @@ def build_worker_command(
     job: ChapterJob,
     worker_max_chars: int,
     cache_path: Path | None,
+    *, worker: WorkerConfig | None = None,
 ) -> list[str]:
     """Build a module invocation; script_path remains accepted for compatibility."""
     command = [
@@ -349,6 +349,8 @@ def build_worker_command(
     command.append("--mp3-only" if args.mp3_only else "--no-mp3-only")
     if args.max_parts_per_run > 0:
         command.extend(["--max-parts-per-run", str(args.max_parts_per_run)])
+    if worker is not None:
+        command.extend(worker_options(args, worker))
     return command
 
 
@@ -362,7 +364,7 @@ def select_next_job(
     if not pending_jobs:
         return None
 
-    gpu_active = any(name.startswith("gpu-") and status.active and not status.cpu_fallback for name, status in statuses.items())
+    gpu_active = worker.provider == "CPUExecutionProvider" and any(name.startswith("gpu-") and status.active and not status.cpu_fallback for name, status in statuses.items())
     budget = cpu_allowed_chunk_budget(statuses, worker.name) if worker.provider == "CPUExecutionProvider" else 0
     if isinstance(pending_jobs, PendingJobs):
         return pending_jobs.select(worker.provider, budget, gpu_active)

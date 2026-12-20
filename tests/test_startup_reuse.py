@@ -99,7 +99,8 @@ def test_provider_probe_shared_across_doctor_and_scheduler(monkeypatch):
     calls = []
     runtime = SimpleNamespace(get_available_providers=lambda: calls.append(1) or ["CPUExecutionProvider"])
     monkeypatch.setitem(sys.modules, "onnxruntime", runtime)
-    assert doctor.check_onnx(None)[0]
+    ok, messages = doctor.check_onnx(None)
+    assert ok and "not tested" in messages[0]
     providers.probe_available_providers().clear()
     assert providers.probe_available_providers() == ["CPUExecutionProvider"]
     assert calls == [1]

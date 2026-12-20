@@ -81,3 +81,4 @@ complete.
 - Current boundaries and completed ingestion decisions: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - April refactor review archive: [docs/reviews/2026-04-refactor.md](docs/reviews/2026-04-refactor.md).
 - July project audit: [docs/reviews/2026-07-project-audit.md](docs/reviews/2026-07-project-audit.md).
+- [Round 6 review of 57a1cb3](docs/reviews/round-6.csv) covers all 500 observations. The ledger distinguishes implementation changes, test coverage and retained behavior.

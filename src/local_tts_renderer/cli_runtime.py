@@ -9,6 +9,7 @@ import tempfile
 import threading
 from functools import lru_cache
 from .worker_session import session_timer
+from .execution_options import speech_speed, voice_id
 import time
 from pathlib import Path
 
@@ -50,9 +51,9 @@ def argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input", nargs="+", help="Markdown file(s) to process.")
     parser.add_argument("--output-dir", "--out", dest="output_dir", default=DEFAULT_OUTPUT_DIR, help="Directory for generated audio and manifests.")
     parser.add_argument("--model-dir", default="models", help="Directory for Kokoro model files.")
-    parser.add_argument("--voice", default=DEFAULT_VOICE, help="Kokoro voice id, for example af_bella.")
+    parser.add_argument("--voice", type=voice_id, default=DEFAULT_VOICE, help="Kokoro voice id, for example af_bella.")
     parser.add_argument("--lang", default=DEFAULT_LANG, help="Language code for Kokoro ONNX.")
-    parser.add_argument("--speed", type=float, default=DEFAULT_SPEED, help="Speech speed multiplier.")
+    parser.add_argument("--speed", type=speech_speed, default=DEFAULT_SPEED, help="Speech speed multiplier.")
     parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help="Max text characters per chunk.")
     parser.add_argument("--max-phoneme-chars", type=int, default=DEFAULT_MAX_PHONEME_CHARS, help="Secondary chunk size cap to avoid phoneme truncation.")
     parser.add_argument("--silence-ms", type=int, default=DEFAULT_SILENCE_MS, help="Silence inserted between chunks.")
@@ -139,12 +140,14 @@ def enable_windows_espeak_fallback() -> None:
     denied = set()
 
     def patched_init(self, library, data_path):
-        if str(library) not in denied:
+        key = (str(library).casefold(), str(data_path).casefold())
+        if key not in denied:
             try:
                 return original_init(self, library, data_path)
             except PermissionError:
-                denied.add(str(library))
+                pass
         load_direct(self, library, data_path)
+        denied.add(key)
 
     def load_direct(self, library, data_path):
         encoded_data_path = None if data_path is None else str(data_path).encode("utf-8")
@@ -155,8 +158,6 @@ def enable_windows_espeak_fallback() -> None:
         except OSError as error:
             raise RuntimeError(f"failed to load espeak library: {str(error)}") from None
 
-        self._tempdir = tempfile.mkdtemp()
-        atexit.register(self._delete_win32)
         self._library = ctypes.cdll.LoadLibrary(str(library_path))
         try:
             if self._library.espeak_Initialize(0x02, 0, encoded_data_path, 0) <= 0:
@@ -164,6 +165,8 @@ def enable_windows_espeak_fallback() -> None:
         except AttributeError:
             raise RuntimeError("failed to load espeak library") from None
 
+        self._tempdir = tempfile.mkdtemp()
+        atexit.register(self._delete_win32)
         self._library_path = library_path
         print(json.dumps({"espeak_copy_fallback": True, "library_path": str(library_path)}), flush=True)
 
@@ -226,7 +229,7 @@ def start_progress_heartbeat(progress_state: dict, interval_seconds: float):
     stop_event = threading.Event()
 
     def emit():
-        while not stop_event.wait(interval_seconds):
+        while not stop_event.wait(min(interval_seconds, threading.TIMEOUT_MAX)):
             send()
 
     thread = threading.Thread(target=emit, name="tts-heartbeat", daemon=True)
@@ -243,19 +246,25 @@ def ensure_model_files(model_dir: Path) -> tuple[Path, Path]:
                                parent_verification=os.environ.get("_LOCAL_TTS_VERIFIED_ASSETS"))
 
 
-def get_onnxruntime(*, preload=True):
-    global _ORT
+_PRELOADED = None
+
+def get_onnxruntime(*, preload=None):
+    global _ORT, _PRELOADED
+    if preload is None:
+        preload = _ORT is None
     if _ORT is None:
         print("[run:bootstrap] loading onnxruntime...", flush=True)
         import onnxruntime as ort  # type: ignore
 
-        preload_dlls = getattr(ort, "preload_dlls", None)
-        if preload and callable(preload_dlls):
+        _ORT = ort
+    if preload and _PRELOADED is not _ORT:
+        preload_dlls = getattr(_ORT, "preload_dlls", None)
+        if callable(preload_dlls):
             try:
                 preload_dlls(directory="")
+                _PRELOADED = _ORT
             except Exception as exc:
-                debug_trace(f"onnxruntime_cuda_preload_failed error={exc!r}")
-        _ORT = ort
+                print(f"[run:warning] CUDA library preload failed: {exc!r}", flush=True)
     return _ORT
 
 
@@ -270,11 +279,11 @@ def get_kokoro_class():
 
 
 def configure_onnx_provider(provider_priority: list[str] | None = None) -> str:
-    explicit = os.environ.get("ONNX_PROVIDER") or (provider_priority or [None])[0]
-    ort = get_onnxruntime(preload=explicit != "CPUExecutionProvider")
+    ort = get_onnxruntime(preload=False)
     available = list(runtime_providers(ort.get_available_providers))
     requested = os.environ.get("ONNX_PROVIDER")
     requested_list = [requested] if requested else []
     resolution = resolve_provider(available=available, requested=requested_list, fallback=provider_priority)
-    os.environ["ONNX_PROVIDER"] = resolution.selected
+    if resolution.selected in ("CUDAExecutionProvider", "TensorrtExecutionProvider"):
+        get_onnxruntime(preload=True)
     return resolution.selected

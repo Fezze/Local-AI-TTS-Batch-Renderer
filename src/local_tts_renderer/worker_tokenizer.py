@@ -49,13 +49,12 @@ class ReusableTokenizer:
             self.backend = make_backend(lang, self.diagnostics)
             self.language = lang
         # Match phonemizer.phonemize's string-input/default-option processing.
-        lines = [line.strip(os.linesep) for line in str2list(text)]
-        lines = [line for line in lines if line.strip()]
+        lines = [line.strip(os.linesep) for line in str2list(text) if line.strip()]
         result = self.backend.phonemize(lines, separator=default_separator, strip=False, njobs=1) if lines else []
         return list2str(result)
 
 
 def reuse_phonemizer(kokoro, diagnostics=False):
     tokenizer = getattr(kokoro, 'tokenizer', None)
-    if tokenizer is not None:
+    if tokenizer is not None and not isinstance(tokenizer, ReusableTokenizer):
         kokoro.tokenizer = ReusableTokenizer(tokenizer, diagnostics)

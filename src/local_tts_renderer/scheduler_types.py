@@ -49,6 +49,7 @@ class ChapterJob:
     document_snapshot: str | None = None
     output_part_minutes: float | None = None
     fresh_pending: bool = False
+    require_gpu: bool = False
 
 
 @dataclass
@@ -62,3 +63,4 @@ class WorkerStatus:
     started_at: float = 0.0
     cpu_fallback: bool = False
     idle_since: float = 0.0
+    retired: bool = False

@@ -31,6 +31,7 @@ class Runtime:
         self.calls = []
 
     def InferenceSession(self, path, sess_options, providers, enable_fallback):
+        assert enable_fallback == 0
         self.calls.append((sess_options, providers))
         provider = CPU if providers == [CPU] else self.active
         return SimpleNamespace(get_providers=lambda: [provider], disable_fallback=lambda: None,
@@ -45,11 +46,16 @@ def test_device_mapping_and_shared_sessions():
                    '--gpu-intra-op-threads', '3')
     child = options(*worker_options(args, workers[0]))
     assert child.gpu_inflight == 2
+    assert [w.name for w in workers] == ['gpu-1', 'gpu-2', 'cpu-1']
+    second, cpu = [options(*worker_options(args, w)) for w in workers[1:]]
+    assert second.gpu_device_ids == (7,) and second.gpu_inflight == 1
+    assert cpu.gpu_device_ids == (0,) and cpu.gpu_inflight == 1
     ort = Runtime()
     runner = SessionRunner(ort, 'model', CUDA, child)
     assert runner.run({}) == CUDA
     settings, providers = ort.calls[0]
     assert settings.intra_op_num_threads == 3
+    assert settings.entries["session.inter_op.allow_spinning"] == "0"
     assert settings.entries['session.intra_op.allow_spinning'] == '0'
     assert providers == [(CUDA, dict(device_id=3, gpu_mem_limit=1500*1024**2,
                                     arena_extend_strategy='kSameAsRequested',
@@ -79,8 +85,9 @@ def test_cpu_fallback_on_session_or_execution_failure():
                                         ('gpu-inflight', '5'), ('gpu-idle-release-seconds', 'nan'),
                                         ('audio-queue-depth', '0'), ('gpu-memory-limit-mb', '-1')])
 def test_bad_controls(flag, value):
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as failure:
         options('--' + flag, value)
+    assert failure.value.code == 2
 
 
 def test_bootstrap_scope_per_card(tmp_path, monkeypatch):
@@ -182,3 +189,93 @@ def test_gpu_threshold_and_effective_caps_are_independent():
         estimated_chunks=3, estimated_chars=n, attempt=1), args) for n in [1233,1234]]
     assert limits == [1350,950]
     assert [effective_limit(args, cap) for cap in limits] == [450,450]
+    args.max_phoneme_chars = 0
+    assert [effective_limit(args, cap) for cap in limits] == limits
+
+
+@pytest.mark.parametrize('error', [ValueError('invalid option'), PermissionError('lock'), RuntimeError('invalid graph')])
+def test_initialization_errors_preserve_cause(error):
+    ort = Runtime()
+    def fail(*args, **kwargs):
+        ort.calls.append(kwargs['providers'])
+        raise error
+    ort.InferenceSession = fail
+    with pytest.raises(type(error)) as caught:
+        SessionRunner(ort, 'model', CUDA, options())
+    assert caught.value is error and len(ort.calls) == 1
+
+
+def test_cpu_then_cuda_configuration(monkeypatch):
+    from local_tts_renderer import cli_runtime
+    calls = []
+    monkeypatch.delenv('ONNX_PROVIDER', raising=False)
+    monkeypatch.setattr(cli_runtime, '_PRELOADED', None)
+    monkeypatch.setattr(cli_runtime, '_ORT', SimpleNamespace(
+        get_available_providers=lambda: [CPU, CUDA], preload_dlls=lambda **kw: calls.append(kw)))
+    assert cli_runtime.configure_onnx_provider([CPU]) == CPU
+    assert not calls
+    assert cli_runtime.configure_onnx_provider([CUDA]) == CUDA
+    assert cli_runtime.configure_onnx_provider([CUDA]) == CUDA
+    assert calls == [dict(directory='')]
+
+
+def test_native_device_range():
+    with pytest.raises(SystemExit):
+        options('--gpu-device-ids', '2147483648')
+
+
+def test_failed_cpu_takeover_is_terminal():
+    ort = Runtime()
+    runner = SessionRunner(ort, 'model', CUDA, options())
+    def fail(*args, **kwargs):
+        raise RuntimeError('CUDA failure')
+    runner.session.run = fail
+    ort.InferenceSession = fail
+    with pytest.raises(RuntimeError, match='CUDA failure'):
+        runner.run({})
+    with pytest.raises(RuntimeError, match='CPU session initialization failed'):
+        runner.run({})
+
+
+@pytest.mark.parametrize('flag,value', [
+    ('--gpu-workers', '999999999'), ('--cpu-workers', '-1'),
+    ('--worker-silence-timeout-seconds', 'nan'), ('--bootstrap-silence-timeout-seconds', 'inf'),
+    ('--gpu-recovery-seconds', 'inf')])
+def test_invalid_scheduling_options(monkeypatch, flag, value):
+    import sys
+    from local_tts_renderer.scheduler_args import parse_args
+    monkeypatch.setattr(sys, 'argv', ['batch', '--input', 'book.md', '--out', 'out', flag, value])
+    with pytest.raises(SystemExit):
+        parse_args()
+
+
+@pytest.mark.parametrize('flag', ['--gpu-memory-limit-mb', '--gpu-intra-op-threads',
+                                  '--cpu-intra-op-threads', '--gpu-idle-release-seconds'])
+def test_native_limits(flag):
+    with pytest.raises(SystemExit):
+        options(flag, str(2**64))
+
+
+def test_real_cuda_audio_matches_library():
+    import os
+    if os.getenv('LOCAL_TTS_TEST_CUDA') != '1':
+        pytest.skip('Requires local assets and CUDA')
+    import numpy as np
+    from local_tts_renderer import cli_runtime
+    from local_tts_renderer.inference_session import create_engine
+    args = cli_runtime.argument_parser().parse_args(['--gpu-fallback-policy', 'strict'])
+    ort = cli_runtime.get_onnxruntime(preload=True)
+    klass = cli_runtime.get_kokoro_class()
+    voices = 'models/voices-v1.0.bin'
+    engine = create_engine(ort, klass, 'models/kokoro-v1.0.onnx', voices, CUDA, args)
+    assert engine.sess.get_providers()[0] == CUDA
+    from local_tts_renderer.speech_backend import espeak_options
+    reference = klass.from_session(engine.sess, voices, **espeak_options())
+    inputs = dict(text='A short sentence.', voice=args.voice, speed=args.speed, lang=args.lang, trim=False)
+    for trim in (False, True):
+        inputs["trim"] = trim
+        expected, rate = reference.create(**inputs)
+        actual, actual_rate = engine.create(**inputs)
+        assert rate == actual_rate and actual.size > 0
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+        assert engine.runner.provider == CUDA

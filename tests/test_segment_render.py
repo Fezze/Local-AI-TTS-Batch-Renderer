@@ -161,3 +161,19 @@ def test_dotted_titles_keep_independent_checkpoints_manifests_and_audio(tmp_path
     assert sibling.read_bytes() == original
     assert alternate_manifest.read_bytes() == alternate_bytes
     assert Path(json.loads(alternate_bytes)['parts'][0]['mp3_path']).is_file()
+
+
+def test_interrupted_silence_aborts_uncommitted_part(tmp_path, monkeypatch, runtime):
+    source, _, args = source_and_args(tmp_path, monkeypatch)
+    args.silence_ms = 100
+    jobs, _, cache = build_jobs([source], Path(args.output_dir), False, job_max_chars=190,
+                                 max_chars=40, max_phoneme_chars=40)
+    original_silence = cli_render_flow.OutputPartWriter.write_silence
+    def interrupt(*args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli_render_flow.OutputPartWriter, 'write_silence', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        execute(jobs[0], source, args, cache[source], monkeypatch)
+    assert not list(Path(args.output_dir).rglob('*.mp3'))
+    monkeypatch.setattr(cli_render_flow.OutputPartWriter, 'write_silence', original_silence)
+    assert execute(jobs[0], source, args, cache[source], monkeypatch) == 0

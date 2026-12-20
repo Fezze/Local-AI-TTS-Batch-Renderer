@@ -2,6 +2,7 @@
 import argparse
 import math
 import os
+import threading
 
 CPU = "CPUExecutionProvider"
 CUDA = "CUDAExecutionProvider"
@@ -18,28 +19,48 @@ def auto(value):
     return 0 if value == "auto" else positive(value)
 
 
+def native_count(value):
+    number = auto(value)
+    if number > 2147483647:
+        raise argparse.ArgumentTypeError("value exceeds native integer range")
+    return number
+
+
 def devices(value):
     ids = tuple(int(device) for device in value.split(","))
-    if min(ids) < 0 or len(set(ids)) != len(ids):
+    if max(ids) > 2147483647 or min(ids) < 0 or len(set(ids)) != len(ids):
         raise argparse.ArgumentTypeError("expected distinct nonnegative device IDs")
     return ids
 
 
+def speech_speed(value):
+    number = float(value)
+    if not 0.5 <= number <= 2.0:
+        raise argparse.ArgumentTypeError("speed must be between 0.5 and 2.0")
+    return number
+
+
+def voice_id(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("voice must not be empty")
+    return value
+
+
 def seconds(value):
     number = float(value)
-    if not math.isfinite(number) or number < 0:
+    if not math.isfinite(number) or not 0 <= number <= threading.TIMEOUT_MAX:
         raise argparse.ArgumentTypeError("expected a finite nonnegative duration")
     return number
 
 
 OPTIONS = {
     "gpu-device-ids": ((0,), devices, None),
-    "gpu-memory-limit-mb": (0, auto, None),
+    "gpu-memory-limit-mb": (0, native_count, None),
     "gpu-arena-strategy": ("power-of-two", str, ("power-of-two", "requested")),
     "gpu-cudnn-search": ("exhaustive", str, ("exhaustive", "heuristic", "default")),
     "gpu-max-workspace": ("on", str, ("on", "off")),
-    "gpu-intra-op-threads": (0, auto, None),
-    "cpu-intra-op-threads": (0, auto, None),
+    "gpu-intra-op-threads": (0, native_count, None),
+    "cpu-intra-op-threads": (0, native_count, None),
     "ort-spinning": ("off", str, ("on", "off")),
     "gpu-prefetch-chunks": (2, int, range(9)),
     "audio-queue-depth": (1, int, range(1, 9)),
@@ -50,10 +71,28 @@ OPTIONS = {
 }
 
 
+HELP = {
+    "gpu-device-ids": "Distinct CUDA ordinals, comma separated. A single render uses the first.",
+    "gpu-memory-limit-mb": "CUDA arena cap per session in MiB, or auto.",
+    "gpu-arena-strategy": "CUDA arena growth strategy.",
+    "gpu-cudnn-search": "cuDNN convolution algorithm search mode.",
+    "gpu-max-workspace": "Allow maximum cuDNN workspace.",
+    "gpu-intra-op-threads": "CPU threads per accelerator session, or auto.",
+    "cpu-intra-op-threads": "Threads per CPU session, or auto.",
+    "ort-spinning": "Allow ONNX Runtime worker threads to spin while idle.",
+    "gpu-prefetch-chunks": "Additional chunks to prepare ahead of inference, 0 disables.",
+    "audio-queue-depth": "Extra chunks buffered for ordered output.",
+    "gpu-inflight": "Concurrent calls per session. Shared mode uses at least the assigned lane count.",
+    "gpu-fallback-policy": "Auto permits CPU takeover, retry delegates recovery to batch, strict requires the first provider.",
+    "gpu-session-mode": "Batch shared mode groups up to four CUDA lanes on each device.",
+    "phoneme-diagnostics": "Enable phonemizer word mismatch diagnostics.",
+}
+
+
 def add_options(parser, batch=False):
     group = parser.add_argument_group("Execution and buffering")
     for flag, (default, convert, choices) in OPTIONS.items():
-        group.add_argument("--" + flag, type=convert, choices=choices, default=default)
+        group.add_argument("--" + flag, type=convert, choices=choices, default=default, help=HELP[flag])
     if batch:
         group.add_argument("--gpu-idle-release-seconds", type=seconds, default=0)
         group.add_argument("--gpu-large-chapter-threshold", type=positive, default=12000)
@@ -102,7 +141,10 @@ def effective_limit(args, value):
 
 def worker_environment(args, worker, directory, package_root):
     env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+    inherited = env.get("PYTHONPATH", "").split(os.pathsep)
+    env["PYTHONPATH"] = os.pathsep.join([package_root, *(p for p in inherited if p and p != package_root)])
+    for key in ("_LOCAL_TTS_VERIFIED_ASSETS", "LOCAL_TTS_REPORT_EACH_CHUNK", "LOCAL_TTS_DEBUG"):
+        env.pop(key, None)
     if hasattr(args, "_verified_assets"):
         env["_LOCAL_TTS_VERIFIED_ASSETS"] = args._verified_assets
     env["ONNX_PROVIDER"] = worker.provider

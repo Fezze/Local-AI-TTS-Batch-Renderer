@@ -133,7 +133,7 @@ def test_scheduler_main_happy_path(monkeypatch) -> None:
 
 
 def test_scheduler_main_returns_nonzero_for_failed_or_pending_jobs(monkeypatch) -> None:
-    for outcome in ("failed", "pending"):
+    for outcome in ("failed", "pending", "close"):
         tmp = _mk_tmp_dir()
         try:
             out = tmp / "out"
@@ -159,11 +159,14 @@ def test_scheduler_main_returns_nonzero_for_failed_or_pending_jobs(monkeypatch) 
             monkeypatch.setattr(core, "start_console_controls", lambda **_k: (__import__("threading").Event(), None))
 
             def fake_run_worker(worker, pending_jobs, _args, _runner_log, *_rest):
-                if outcome == "failed":
+                if outcome in ("failed", "close"):
                     try:
                         pending_jobs.pop(0)
                     except IndexError:
                         return
+                    if outcome == "close":
+                        _rest[5]["done"] += 1
+                        raise OSError("idle close failed")
                     _rest[5]["failed"] += 1
 
             monkeypatch.setattr(core, "run_worker", fake_run_worker)
@@ -174,7 +177,9 @@ def test_scheduler_main_returns_nonzero_for_failed_or_pending_jobs(monkeypatch) 
             assert finish["event"] == "batch_finish"
             assert finish["exit_code"] == 1
             assert finish["failed"] == (1 if outcome == "failed" else 0)
-            assert finish["pending"] == (0 if outcome == "failed" else 1)
+            assert finish["pending"] == (1 if outcome == "pending" else 0)
+            if outcome == "close":
+                assert "idle close failed" in finish["worker_errors"][0]["error"]
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

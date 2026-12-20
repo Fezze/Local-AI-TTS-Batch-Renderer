@@ -11,7 +11,7 @@ from .cli_audio_utils import create_audio_with_retry, write_mp3_from_wav
 from .worker_snapshot import SnapshotReader
 from .render_guard import validate_output_names, validate_settings
 from .execution_options import CPU
-from .inference_session import ProviderFailure, create_engine
+from .inference_session import ProviderFailure, create_engine, provider_error
 from .work_planning import select_chapter_text
 from .input_paths import expand_pattern, validate_source_outputs
 from .cli_models import PartialRunComplete
@@ -94,7 +94,11 @@ def _group_directory_map_for_source(document: SourceDocument) -> dict[str, Path]
 
 
 def initialize_session(args, output_dir):
+    if not args.voice.strip() or not 0.5 <= args.speed <= 2.0:
+        raise ValueError("Expected a voice and speed between 0.5 and 2.0")
     initialized_at = time.monotonic()
+    if len(getattr(args, "gpu_device_ids", (0,))) > 1:
+        print(f"[run:device-selection] single render uses CUDA device {args.gpu_device_ids[0]}", flush=True)
     runtime_temp_dir = configure_runtime_temp_dir(output_dir=output_dir, temp_dir=args.temp_dir)
     enable_windows_espeak_fallback()
     model_dir = Path(args.model_dir).resolve()
@@ -108,18 +112,24 @@ def initialize_session(args, output_dir):
     provider_priority = parse_provider_priority(args.providers)
     expected = os.environ.get("ONNX_PROVIDER") or provider_priority[0]
     provider = configure_onnx_provider(provider_priority=provider_priority)
+    if provider != expected and getattr(args, "gpu_fallback_policy", "auto") == "strict":
+        raise ProviderFailure(f"Unavailable provider {expected}, selected {provider}")
     if provider == CPU and expected != CPU:
         policy = getattr(args, "gpu_fallback_policy", "auto")
-        if policy == "strict" or (policy == "retry" and os.getenv("_LOCAL_TTS_GPU_ASSIGNED")):
+        if policy == "retry":
             raise ProviderFailure(f"Unavailable provider {expected}")
         print("[run:provider] CPUExecutionProvider", flush=True)
     ort = get_onnxruntime()
-    print(json.dumps({"onnx_provider_preference": provider, "available_providers": list(runtime_providers(ort.get_available_providers)), "runtime_temp_dir": str(runtime_temp_dir)}), flush=True)
+    print(json.dumps({"requested_providers": provider_priority, "onnx_provider_preference": provider, "available_providers": list(runtime_providers(ort.get_available_providers)), "runtime_temp_dir": str(runtime_temp_dir)}), flush=True)
     KokoroClass = get_kokoro_class()
     print("[run:bootstrap] creating kokoro session...", flush=True)
     kokoro = create_engine(ort, KokoroClass, model_path, voices_path, provider, args)
     check_termination()
-    print(json.dumps({"session_providers": kokoro.sess.get_providers()}), flush=True)
+    active = kokoro.sess.get_providers()
+    options = kokoro.sess.get_provider_options() if hasattr(kokoro.sess, "get_provider_options") else {}
+    fields = {"device_id", "arena_extend_strategy", "gpu_mem_limit", "cudnn_conv_algo_search"}
+    placement = {key: value for key, value in options.get(active[0], {}).items() if key in fields}
+    print(json.dumps({"session_providers": active, "provider_options": placement}), flush=True)
     if args.warmup_text and args.warmup_text.strip():
         print("[run:warmup] start", flush=True)
         warmup_start = time.time()
@@ -135,7 +145,7 @@ def initialize_session(args, output_dir):
             print(f"[run:warmup] done elapsed={time.time() - warmup_start:.2f}s", flush=True)
         except Exception as exc:
             print(f"[run:warmup] failed error={exc}", flush=True)
-            if provider != CPU:
+            if kokoro.sess.get_providers()[0] != CPU and provider_error(exc):
                 raise ProviderFailure(f"warmup failed: {exc}") from exc
 
     print(json.dumps({"event": "session_metrics", "initialization_seconds": time.monotonic() - initialized_at}), flush=True)
@@ -231,7 +241,7 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
         else:
             document = _load_document_for_source(source_path, md_single_chapter, max_chapter_chars, md_chapter_heading_level)
         chapters = document.chapters
-        if source_document is None and not args.chapter_cache:
+        if not args.chapter_cache and any(not c.text or not c.text.strip() for c in chapters):
             filtered = [chapter for chapter in chapters if chapter.text and chapter.text.strip()]
             if len(filtered) != len(chapters):
                 chapters = filtered
@@ -262,11 +272,12 @@ def main(args=None, *, runtime=None, source_document=None) -> int:
                     print(str(exc), file=sys.stderr)
                     return 2
             chapter_group = original_chapter.group
-            if not args.output_name or (not args.output_subdir and chapter_group):
+            output_name = args.output_name
+            if not output_name or (not args.output_subdir and chapter_group):
                 group_dir_map, chapter_numbers = build_output_layout(chapters, document.navigation)
-                chapter_position = chapter_numbers[args.chapter_index]
+                if not output_name:
+                    output_name = f"{chapter_numbers[args.chapter_index]:02d}-{sanitize_filename_component(original_chapter.title)}"
             chapter_title = original_chapter.title
-            output_name = args.output_name or f"{chapter_position:02d}-{sanitize_filename_component(chapter_title)}"
             chapter_subdir = Path(args.output_subdir) if args.output_subdir else Path()
             if not args.output_subdir and chapter_group:
                 chapter_subdir = Path(slugify(source_path.stem)) / group_dir_map.get(chapter_group, Path(sanitize_filename_component(chapter_group)))

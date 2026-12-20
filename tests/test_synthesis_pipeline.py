@@ -19,12 +19,16 @@ def test_fast_token_batches_match_original():
     engine = Kokoro.__new__(Kokoro)
     original = Tokenizer()
     fast = ReusableTokenizer(original)
-    for text in ("Hello! How are you?", "‘Hello,’ said Jones.\n...\nHello again.", "A, B, C?!",
+    for text in ("x" * 700, "Hello! How are you?", "‘Hello,’ said Jones.\n...\nHello again.", "A, B, C?!",
                  "This is an English sentence. " * 35, "UK & US; cost $2,000.50.", "   ", "!!!"):
         reference = original.phonemize(text, 'en-us')
         assert fast.phonemize(text) == reference
         encoded = list(fast.token_batches(text, 'en-us', engine._split_phonemes, MAX_PHONEME_LENGTH))
         assert encoded == [original.tokenize(p[:MAX_PHONEME_LENGTH]) for p in engine._split_phonemes(reference)]
+    for lang in ("en-gb", "en-us"):
+        reference = original.phonemize("Switch language.", lang)
+        actual = fast.token_batches("Switch language.", lang, engine._split_phonemes, MAX_PHONEME_LENGTH)
+        assert list(actual) == [original.tokenize(p) for p in engine._split_phonemes(reference)]
 
 
 @pytest.mark.parametrize("modern", [False, True])
@@ -47,7 +51,7 @@ def test_adapter_reuses_voice_input_metadata_and_prepared_batches(modern):
     engine.tokenizer = engine
     def inputs():
         looked_up.append(True)
-        return [SimpleNamespace(name='input_ids' if modern else 'tokens')]
+        return [SimpleNamespace(name=name) for name in ('input_ids' if modern else 'tokens', 'speed', 'style')]
     feeds = []
     runner = SimpleNamespace(session=SimpleNamespace(get_inputs=inputs),
                              run=lambda feed: feeds.append(feed) or audio)
@@ -59,6 +63,12 @@ def test_adapter_reuses_voice_input_metadata_and_prepared_batches(modern):
     assert feeds[0] is feeds[1]
     tokens = feeds[0]['input_ids' if modern else 'tokens']
     assert tokens.dtype == np.int64 and tokens.tolist() == [[0, 4, 8, 0]]
+    assert feeds[0]["speed"].tolist() == pytest.approx([0 if modern else 0.9])
+    adapter.prepare("word", "en-gb")
+    assert prepared[-1] == ("word", "en-gb")
+    for i in range(128):
+        adapter.prepare(str(i), "en-us")
+    assert ("word", "en-us") not in adapter.cache
     assert feeds[0]['style'].tolist() == [6, 7, 8]
     assert feeds[0]['speed'].dtype == (np.int32 if modern else np.float32)
 
@@ -93,7 +103,8 @@ def test_out_of_order_inference_ordered_output_and_prefetch():
         assert next(pending) == (chunks[0], "0")
         assert set(started) <= {"0", "1", "2"}
         assert list(pending) == [(c, c.text) for c in chunks[1:]]
-    assert all(not thread.is_alive() for thread in stream.pool._threads)
+        assert sorted(started) == [c.text for c in chunks]
+    assert all(not thread.is_alive() for thread in stream.pool._threads | stream.prefetch._threads)
 
 
 def test_failure_is_delivered_after_previous_audio_and_drains():
@@ -107,7 +118,7 @@ def test_failure_is_delivered_after_previous_audio_and_drains():
         assert [next(pending)[1], next(pending)[1]] == ["0", "1"]
         with pytest.raises(ValueError, match="bad chunk"):
             next(pending)
-    assert all(not thread.is_alive() for thread in stream.pool._threads)
+    assert all(not thread.is_alive() for thread in stream.pool._threads | stream.prefetch._threads)
 
 
 def test_pcm_matches_original_and_preserves_input():
@@ -174,6 +185,7 @@ def test_punctuation_hooks_and_diagnostic_opt_in():
         pieces, marks = original.preserve(lines)
         parts, tags = fast.preserve(lines)
         assert pieces == parts
+        assert [(m.index, m.position, m.mark) for m in marks] == tags
         spoken = [part + ' ' for part in parts]
         assert fast.restore(spoken[:], tags, default_separator, False) == original.restore(
             spoken[:], marks, default_separator, False)

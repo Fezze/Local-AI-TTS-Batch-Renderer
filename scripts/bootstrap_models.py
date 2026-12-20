@@ -10,14 +10,19 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from local_tts_renderer.model_bootstrap import ensure_model_files
+from local_tts_renderer.execution_options import add_options, voice_id, speech_speed
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Download and validate the Kokoro model files.")
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="Download and validate the Kokoro model files.")
     parser.add_argument("--model-dir", default="models")
+    # Validate shared execution controls before network or model access.
+    add_options(parser, batch=True)
+    parser.add_argument("--voice", type=voice_id)
+    parser.add_argument("--speed", type=speech_speed)
     args, _ = parser.parse_known_args(argv)
-    model_dir = Path(args.model_dir).resolve()
     try:
+        model_dir = Path(args.model_dir).resolve()
         model_path, voices_path = ensure_model_files(model_dir)
     except Exception as exc:
         print(f"[models] bootstrap=fail error={exc}", file=sys.stderr, flush=True)
